@@ -38,6 +38,9 @@ const TAG_WORDS = {
   posies: 'flowers', bouquet: 'flowers', sunbouquet: 'flowers',
   keychain: 'keychain', lovey: 'lovey', bundle: 'bundle', pack: 'bundle', collection: 'bundle',
   sweater: 'wearable', jacket: 'wearable', earmuffs: 'wearable', blanket: 'blanket', pillow: 'home',
+  bee: 'bee', bees: 'bee', bumblebee: 'bee', stingray: 'stingray', turtles: 'turtle', strawberry: 'food', strawberries: 'food', avocado: 'food', cupcake: 'food',
+  teapot: 'teapot', koala: 'koala', lion: 'lion', tiger: 'tiger', monkey: 'monkey', giraffe: 'giraffe', whale: 'whale', jellyfish: 'jellyfish', butterfly: 'butterfly',
+  snail: 'snail', panda: 'panda', llama: 'llama', alpaca: 'llama', kangaroo: 'kangaroo', highland: 'cow', mushroom: 'mushroom', cactus: 'cactus', doll: 'doll', bat: 'bat', badger: 'badger',
   charizard: 'pokemon', snorlax: 'pokemon', mosslax: 'pokemon', sylveon: 'pokemon', mini: 'mini',
 };
 const SMALL = new Set(['the', 'and', 'of', 'in', 'with', 'a', 'an', 'on', 'for', 'to', 'by']);
@@ -45,6 +48,23 @@ const SMALL = new Set(['the', 'and', 'of', 'in', 'with', 'a', 'an', 'on', 'for',
 const NO_SUBSTRING = new Set(['advent', 'rose', 'pack', 'mini', 'robin', 'horse', 'collection', 'bundle']);
 const squash = s => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 const loose = key => new RegExp('(by[\\s_-]*)?[\\s_(-]*' + key.split('').join('[\\s_.\\-]*') + '[\\s_)]*', 'i');
+
+// kinds of pattern mentioned in a piece of writing (whole words only)
+export function tagsIn(text) {
+  const words = new Set((text || '').toLowerCase().split(/[^a-z]+/)), tags = new Set();
+  for (const [w, t] of Object.entries(TAG_WORDS)) if (words.has(w) && !['pack', 'collection'].includes(w)) tags.add(t);
+  if (/no[\s_-]*sew/i.test(text)) tags.add('no-sew');
+  return [...tags].sort().slice(0, 6);
+}
+// a file name that says nothing about what's inside: IMG_2041, 448201933_n, scan 3, 7f3a9c...
+export function poorName(name) {
+  if (/^screen[\s_-]?shot/i.test(name)) return true;
+  const n = name.replace(/\.\w{2,5}$/, '');
+  if (/^[\da-f-]{16,}$/i.test(n) || (/^\S{12,}$/.test(n) && (n.match(/\d(?=[a-z])|[a-z](?=\d)/gi) || []).length > 3)) return true;
+  const rest = n.replace(/screen\s?shot|whats\s?app|instagram/gi, ' ').split(/[^\p{L}]+|(?<=\p{Ll})(?=\p{Lu})/u)
+    .filter(w => w.length > 2 && !/^(img|image|images|photo|photos|picture|pictures|pasted|snip|capture|untitled|document|doc|scan|scanned|dsc|dscn|pxl|pic|pdf|file|download|downloaded|copy|pattern|patterns|crochet|page|new|final|eng|english|post|reel|story|video|the|web|index|temp|unnamed|unknown|attachment|resized|edited|original|jpg|png|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)$/i.test(w));
+  return !rest.length;
+}
 
 export function tidy(filename) {
   let s = filename.replace(/(\.(pdf|png|jpe?g|webp|heic))+$/i, '');

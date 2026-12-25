@@ -320,3 +320,43 @@ input[type=file]:not(.sr) { padding: .35rem .5rem; }
   .carry { grid-template-columns: 19rem 1fr; gap: 0 1.6rem; margin-bottom: 2rem; }
   .carry h3 { font-size: 2.2rem; }
 }
+
+/* ---------- the drop box ---------- */
+.drop { margin-bottom: 1.2rem; }
+.drop-box { position: relative; display: flex; flex-direction: column; gap: .15rem; align-items: center; justify-content: center; text-align: center; min-height: 7rem; padding: 1rem; margin: 0 0 .6rem; border: 3px dashed var(--raspberry); border-radius: 14px; background: var(--blush); cursor: pointer; font-weight: 400; color: var(--soft); }
+.drop-box b { font-size: 1.15rem; color: var(--deep); }
+.drop-box:hover, .dragging .drop-box { background: var(--petal); }
+.dragging .drop-box { border-style: solid; }
+.dragging .photo.add { background: var(--petal); border-style: solid; }
+.drop-box:focus-within { outline: 3px solid var(--ink); outline-offset: 2px; }
+.for-touch { display: none; }
+@media (hover: none) { .for-mouse { display: none; } .for-touch { display: inline; } }
+.drop [role=status] p { margin: .6rem 0 0; }
+.drop [role=status] .bad { padding: .6rem .8rem; border-radius: 10px; background: #fde9e7; color: #7d1c16; font-weight: 700; overflow-wrap: anywhere; }
+.drop-files { list-style: none; margin: .5rem 0 0; padding: 0; }
+.drop-files li { display: flex; align-items: center; justify-content: space-between; gap: .6rem; border-bottom: 1px solid var(--line); }
+.drop-files b { overflow-wrap: anywhere; }
+.drop-files small { display: block; color: var(--soft); font-size: .9rem; }
+.drop-files .off b { font-weight: 400; color: var(--soft); }
+.drop .photos { margin-top: .6rem; }
+.drop .photos:empty { display: none; }
+.drop .photos .hint { grid-column: 1 / -1; margin: 0; }
+.picked { text-align: center; }
+.picked img { width: 100%; aspect-ratio: 1; object-fit: cover; display: block; border-radius: 6px; border: 1px solid var(--line); background: #fff; }
+.as-label { font-weight: 700; margin-bottom: .3rem; }
+button.photo.add { font: inherit; font-weight: 700; }
+
+/* ---------- import list pictures ---------- */
+.imp-pic { flex: none; width: 6rem; aspect-ratio: 1; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: var(--blush); color: var(--soft); font: inherit; font-size: .85rem; overflow: hidden; display: grid; place-items: center; cursor: zoom-in; }
+.imp-pic:disabled { cursor: default; }
+.imp-pic img { width: 100%; height: 100%; object-fit: contain; background: #fff; display: block; }
+.imp-cap { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.imp-fields [data-note] { display: block; }
+.imp-fields [data-note]:empty { display: none; }
+.left { margin: .5rem 0; }
+.left ul { margin: 0 0 .8rem; padding-left: 1.2rem; }
+.left li { margin-bottom: .4rem; overflow-wrap: anywhere; }
+@media (min-width: 700px) { .imp-pic { width: 9rem; } }
+@media (max-width: 480px) { .imp-row { flex-wrap: wrap; } .imp-fields { flex: 1 0 100%; } }
+[data-page=patterns] .cover img, .carry .cover img { object-fit: contain; object-position: center; }
+[data-for] .hint { margin-bottom: 1rem; }

@@ -1,8 +1,8 @@
 // Service worker: lets the app open with no internet.
 // App files: try the network first (so updates show up), fall back to the saved copy.
 // PDF viewer and typeface (from the CDN): saved once, then used from the cache.
-const CACHE = 'crochet-v6';
-const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'db.js', 'tidy.js', 'merge.js', 'sync.js', 'manifest.webmanifest', 'icon.svg', 'icons/apple-touch-icon.png', 'icons/icon-192.png', 'icons/icon-512.png'];
+const CACHE = 'crochet-v9';
+const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'db.js', 'tidy.js', 'files.js', 'pages.js', 'shots.js', 'merge.js', 'sync.js', 'manifest.webmanifest', 'icon.svg', 'icons/apple-touch-icon.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 const FROM_CDN = [
   'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs',
   'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs',

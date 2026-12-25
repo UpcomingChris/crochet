@@ -1,7 +1,10 @@
 import { db, onOtherWindowSaved } from './db.js';
-import { tidy } from './tidy.js';
+import { tidy, poorName, tagsIn } from './tidy.js';
+import { readPage, titleFrom, pdfWords } from './pages.js';
+import { shotInfo, findPost, readShot } from './shots.js';
 import { merge3 } from './merge.js';
 import * as od from './sync.js';
+import { identify, whyNot, readWord, KIND_NAMES } from './files.js';
 
 /* =========================================================
    Helpers
@@ -175,22 +178,76 @@ async function sha256(blob) {
   const h = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
   return [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
+// opens a PDF by reading only the bits it needs, so a huge one is still quick
+async function openPdf(file) {
+  const pdfjs = await loadPdfJs();
+  try {
+    const range = new pdfjs.PDFDataRangeTransport(file.size, new Uint8Array(await file.slice(0, 65536).arrayBuffer()));
+    range.requestDataRange = (a, b) => file.slice(a, b).arrayBuffer().then(d => range.onDataRange(a, new Uint8Array(d)));
+    if (file.size > 4e6) return await pdfjs.getDocument({ range, disableAutoFetch: true, disableStream: true }).promise;
+  } catch (e) { if (e?.name === 'PasswordException') throw e; console.warn('Reading all of', file.name, e); }
+  return pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+}
+// a shrunk copy of a picture, for covers
+async function smallPicture(file) {
+  let bmp = await createImageBitmap(file).catch(() => null);
+  if (!bmp) { const jpg = await toJpg(file); bmp = jpg && await createImageBitmap(jpg).catch(() => null); }
+  if (!bmp) return null;
+  const r = findPost(bmp) || { x: 0, y: 0, w: bmp.width, h: bmp.height }; // of a phone screenshot, just the picture in the post
+  const k = Math.min(1, 640 / Math.max(r.w, r.h)), c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(r.w * k)); c.height = Math.max(1, Math.round(r.h * k));
+  const g = c.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(bmp, r.x, r.y, r.w, r.h, 0, 0, c.width, c.height);
+  bmp.close();
+  return new Promise(r => c.toBlob(r, 'image/jpeg', 0.85));
+}
+// who posted and designed it, if it's a phone screenshot of a post
+async function whoMade(file) {
+  const bmp = await createImageBitmap(file).catch(() => null), post = bmp && findPost(bmp);
+  if (!post) { bmp?.close(); return null; }
+  try {
+    const r = await readShot(bmp, post);
+    const known = tidy(r.designer.replace('@', '') || r.account).designer; // written properly, if it's one the app knows
+    return { ...r, designer: known || r.designer || (r.account && '@' + r.account) };
+  } catch (e) { console.warn('Couldn’t read', file.name, e); return null; } finally { bmp.close(); }
+}
+// the cover, and the name and designer written on the first pages
+async function lookPdf(file) {
+  const out = { thumb: null, title: '', designer: '' };
+  let doc;
+  try { doc = await openPdf(file); } catch (e) { if (e?.name === 'PasswordException') out.bad = `“${file.name}” has a password on it, so the app can’t open it.`; else if (e?.name === 'InvalidPDFException') out.bad = whyNot('damaged', file.name); else console.warn(e); return out; }
+  try {
+    out.thumb = await pdfCover(doc);
+    const info = (await doc.getMetadata().catch(() => null))?.info, items = [];
+    for (let n = 1; n <= Math.min(2, doc.numPages); n++) { items.push(...(await (await doc.getPage(n)).getTextContent()).items); if (n === 1 && items.length > 400) break; }
+    const w = pdfWords(info, items);
+    out.title = w.title ? tidy(w.title).title : '';
+    out.designer = w.designer;
+  } catch (e) { console.warn(file.name, e); } finally { doc.destroy(); }
+  return out;
+}
+async function pdfCover(doc) {
+  const page = await doc.getPage(1);
+  const vp = page.getViewport({ scale: 480 / page.getViewport({ scale: 1 }).width });
+  const c = document.createElement('canvas');
+  c.width = Math.floor(vp.width); c.height = Math.floor(vp.height);
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+  await page.render({ canvasContext: g, viewport: vp }).promise;
+  return new Promise(r => c.toBlob(r, 'image/jpeg', 0.8));
+}
 // small cover picture: first page of a PDF, or a shrunk copy of a picture
 async function makeThumb(file) {
   try {
-    if (file.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(file.name)) return await storeFile(file, 480, { kind: 'thumb' });
-    const pdfjs = await loadPdfJs();
-    const doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+    if (file.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(file.name)) {
+      const blob = await smallPicture(file);
+      return blob && await storeFile(new File([blob], 'cover.jpg', { type: 'image/jpeg' }), 0, { kind: 'thumb' });
+    }
+    const doc = await openPdf(file);
     try {
-      const page = await doc.getPage(1);
-      const vp = page.getViewport({ scale: 480 / page.getViewport({ scale: 1 }).width });
-      const c = document.createElement('canvas');
-      c.width = Math.floor(vp.width); c.height = Math.floor(vp.height);
-      const g = c.getContext('2d');
-      g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
-      await page.render({ canvasContext: g, viewport: vp }).promise;
-      const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.8));
-      return await storeFile(new File([blob], 'cover.jpg', { type: 'image/jpeg' }), 0, { kind: 'thumb' });
+      return await storeFile(new File([await pdfCover(doc)], 'cover.jpg', { type: 'image/jpeg' }), 0, { kind: 'thumb' });
     } finally { doc.destroy(); }
   } catch (e) { console.warn('No cover for', file.name, e); return null; }
 }
@@ -243,11 +300,13 @@ function openModal(title, body, { ok = 'Save', danger = false, onOpen, wide = fa
     f.onsubmit = async e => {
       e.preventDefault();
       if (busy) return;
+      if (f.reading) { busy = true; await f.reading; busy = false; } // a file that's still being looked at may fill things in
       for (const el of f.querySelectorAll('input[required]:not([type=file]), textarea[required]')) if (!el.value.trim()) el.value = ''; // only spaces counts as empty
       if (!f.checkValidity()) { f.reportValidity(); return; }
       const label = okBtn.textContent;
       busy = true; okBtn.disabled = true; showErr('');
       try {
+
         const r = { fd: new FormData(f), form: f };
         const problem = await check?.(r.fd, f);
         if (problem) { showErr(problem); return; }
@@ -274,10 +333,10 @@ async function sheet(title, actions) {
 }
 const confirmBox = (title, msg, ok = 'Delete') => openModal(title, `<p>${msg}</p>`, { ok, danger: true }).then(Boolean);
 
-function lightbox(fileId, { onDelete } = {}) {
+function lightbox(fileId, { onDelete, src } = {}) {
   const d = document.createElement('dialog');
   d.className = 'lightbox';
-  d.innerHTML = `<img data-file="${fileId}" alt=""><div class="btn-row">
+  d.innerHTML = `<img ${src ? `src="${src}"` : `data-file="${fileId}"`} alt=""><div class="btn-row">
     <button class="btn primary" data-close>Close</button>${onDelete ? '<button class="btn" data-del>Delete photo</button>' : ''}</div>`;
   document.body.append(d);
   hydrate(d);
@@ -291,6 +350,238 @@ function lightbox(fileId, { onDelete } = {}) {
   });
   d.addEventListener('cancel', close);
   d.showModal();
+}
+
+/* =========================================================
+   Dropping, choosing and pasting files
+   ========================================================= */
+// Whatever is open on top gets what's dropped or pasted: a box with a drop box in it, or the page's photos.
+let pageSink = null;
+const sinkNow = () => { const d = $$('dialog[open]').pop(); return d ? d.sink : pageSink; };
+const inField = t => !!t?.closest?.('textarea, select, input:not([type=checkbox]):not([type=radio]):not([type=file])');
+const oneAddress = t => { const s = t.trim(); return !/\s/.test(s) && /^(https?:\/\/|www\.)/i.test(s) ? webAddress(s) : ''; };
+let ownDrag = false; // a picture dragged about inside the app isn't a new file
+document.addEventListener('dragstart', () => { ownDrag = true; });
+document.addEventListener('dragend', () => { ownDrag = false; });
+const dragKind = e => {
+  if (ownDrag) return '';
+  const t = [...(e.dataTransfer?.types || [])];
+  return t.includes('Files') ? 'files' : t.includes('text/uri-list') && !inField(e.target) ? 'link' : '';
+};
+const showDrag = on => document.body.classList.toggle('dragging', on);
+let dragTimer = 0;
+document.addEventListener('dragover', e => {
+  const k = dragKind(e);
+  if (!k) return;
+  e.preventDefault(); // otherwise a file that misses the box opens in place of the app
+  const s = sinkNow(), can = !!s && (k === 'files' || !!s.text);
+  e.dataTransfer.dropEffect = can ? 'copy' : 'none';
+  showDrag(can);
+  clearTimeout(dragTimer);
+  dragTimer = setTimeout(() => showDrag(false), 400);
+});
+document.addEventListener('drop', e => {
+  const k = dragKind(e), s = sinkNow();
+  showDrag(false);
+  if (!k) return;
+  e.preventDefault();
+  const entries = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry?.()).filter(Boolean); // only readable during the drop
+  if (k === 'files' && entries.some(x => x.isDirectory)) return s?.folders ? s.folders(entries) : s?.tell?.('That’s a folder. To add lots of patterns at once, close this and press “Bring in a folder” on the Patterns page.');
+  if (k === 'files') return s?.files([...e.dataTransfer.files]);
+  s?.text?.(e.dataTransfer.getData('text/uri-list').split(/\r?\n/).find(l => l && l[0] !== '#') || '');
+});
+document.addEventListener('paste', e => {
+  const s = sinkNow(), text = e.clipboardData?.getData('text/plain') || '';
+  if (!s) return;
+  if (text && inField(e.target)) return; // ordinary pasting of words
+  const files = [...(e.clipboardData?.files || [])];
+  if (sendPaste(s, files, text)) e.preventDefault();
+});
+// Copying from Word or Excel gives words and a picture of them: use the words where words can go
+function sendPaste(s, files, text) {
+  const useText = s.text && text.trim() && files.every(f => f.type.startsWith('image/') && f.name !== text.trim());
+  if (useText) s.text(text); else if (files.length) s.files(files); else return false;
+  return true;
+}
+const canPaste = () => !!navigator.clipboard?.read;
+async function pasteButton(s, tell) {
+  let files = [], text = '';
+  try {
+    for (const it of await navigator.clipboard.read()) {
+      const pic = it.types.find(t => t.startsWith('image/') && t !== 'image/svg+xml');
+      if (pic) files.push(new File([await it.getType(pic)], 'Pasted picture', { type: pic }));
+      if (it.types.includes('text/plain')) text ||= await (await it.getType('text/plain')).text();
+    }
+  } catch (e) {
+    console.warn(e);
+    return tell(e.name === 'NotAllowedError' ? 'The app wasn’t allowed to see what you copied. Press Paste again and say yes, or use Ctrl + V.' : 'That couldn’t be pasted. Try Ctrl + V, or choose the file instead.');
+  }
+  if (!sendPaste(s, files, text)) tell(`There’s nothing here to paste. Copy a picture${s.text ? ', some words or a web address' : ''} first.`);
+}
+async function toJpg(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const c = document.createElement('canvas'), k = Math.min(1, 2400 / Math.max(img.naturalWidth, img.naturalHeight));
+    c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.88));
+    return blob && new File([blob], file.name.replace(/\.\w+$/, '') + '.jpg', { type: 'image/jpeg' });
+  } catch { return null; } finally { URL.revokeObjectURL(url); }
+}
+// a picture that's sure to open, or null
+async function goodPicture(file, kind) {
+  if (kind === 'photo') return toJpg(file);
+  try { (await createImageBitmap(file)).close(); return file; } catch { return null; }
+}
+// the photo parts of a page: pictures only
+function photoSink(add) {
+  let queue = Promise.resolve();
+  const files = list => (queue = queue.then(async () => {
+    const good = [], bad = [];
+    for (const f of list) {
+      const { kind } = await identify(f), pic = ['image', 'photo'].includes(kind) && await goodPicture(f, kind);
+      if (pic) good.push(pic); else bad.push(KIND_NAMES[kind] && !['image', 'photo'].includes(kind) ? `“${f.name}” is a ${KIND_NAMES[kind]}. Only photos can go here.` : whyNot(kind === 'image' ? 'badimage' : kind, f.name));
+    }
+    if (good.length) await add(good);
+    if (bad.length) toast(bad.join(' '), 8000); else if (good.length) toast(plural(good.length, 'photo') + ' added');
+  }).catch(e => { console.error(e); toast(saveError(e), 8000); }));
+  return { files, tell: m => toast(m, 7000), paste() { return pasteButton(this, m => toast(m, 7000)); } };
+}
+
+const dropHtml = pics => `<div class="drop">
+  <label class="drop-box"><b class="for-mouse">Drop ${pics ? 'photos' : 'your pattern'} here</b><b class="for-touch">Choose ${pics ? 'photos' : 'your pattern'}</b>
+    <span class="for-mouse">or press to choose, or paste with Ctrl + V</span>${pics ? '' : '<span>PDF, photos, Word or text file</span>'}
+    <input type="file" multiple class="sr" ${pics ? 'accept="image/*"' : ''} data-choose></label>
+  ${canPaste() ? '<button type="button" class="btn" data-paste>Paste</button>' : ''}
+  <div role="status" data-said></div><ul class="drop-files" data-files></ul><div class="photos" data-pics></div></div>`;
+function wireDrop(f, { pics: onlyPics = false, source = {} } = {}) {
+  const q = s => f.querySelector(s), box = q('.drop');
+  let pdfs = [], pics = [], notes = []; // notes: the Word and text files whose words were used
+  const kind = () => onlyPics ? 'image' : q('[name=stype]:checked')?.value;
+  const setKind = k => { const r = q(`[name=stype][value=${k}]`); r.checked = true; r.dispatchEvent(new Event('change', { bubbles: true })); };
+  const hasMain = () => ({ pdf: pdfs.length || pdfList(source).length, image: true, link: f.url?.value.trim(), text: f.text?.value.trim() })[kind()];
+  const say = (good, bad = []) => { q('[data-said]').innerHTML = good.map(m => `<p>${esc(m)}</p>`).join('') + bad.map(m => `<p class="bad">${esc(m)}</p>`).join(''); };
+  const touched = () => f.dispatchEvent(new Event('change', { bubbles: true })); // so Cancel asks first
+  const auto = {};
+  const fill = (name, v) => { const el = f[name]; if (v && (!el.value.trim() || el.value === auto[name])) el.value = auto[name] = v; };
+  const nameFrom = file => {
+    if (onlyPics || poorName(file.name)) return;
+    const t = tidy(file.name.replace(/\.(docx?|txt|text|md|gif|bmp|heif|avif)$/i, ''));
+    fill('title', t.title); fill('designer', t.designer); fill('tags', t.tags.join(' '));
+  };
+  const useText = (t, replaceable = true) => {
+    const el = f.text, old = el.value.trim();
+    el.value = old && !(replaceable && el.value === el.defaultValue) ? el.value.trimEnd() + '\n\n' + t : t;
+    setKind('text');
+  };
+  const draw = () => {
+    const k = kind(), row = (n, label, cut, off) => `<li${off ? ' class="off"' : ''}><span><b>${esc(n)}</b><small>${label}</small></span><button type="button" class="link" data-cut="${cut}" aria-label="Remove ${esc(n)}">Remove</button></li>`;
+    q('[data-files]').innerHTML = pdfs.map((x, i) => row(x.name, k !== 'pdf' ? 'PDF. Won’t be saved unless you pick PDF below' : pdfs.length > 1 ? `PDF, part ${i + 1}` : 'PDF', 'pdf' + i, k !== 'pdf')).join('') +
+      (k === 'text' ? notes.map((x, i) => row(x.name, x.label, 'note' + i)).join('') : '');
+    q('[data-pics]').innerHTML = (pics.length && !onlyPics ? `<p class="hint">${k === 'image' ? 'These are the pattern:' : 'These go with the pattern’s photos:'}</p>` : '') +
+      pics.map((x, i) => `<div class="picked"><img src="${x.url}" alt="Picture ${i + 1}"><button type="button" class="link" data-cut="pic${i}" aria-label="Remove picture ${i + 1}">Remove</button></div>`).join('');
+  };
+  const addPics = list => { for (const file of list) pics.push({ file, url: URL.createObjectURL(file) }); };
+  async function take(list) {
+    const good = [], bad = [], got = { pdf: [], pic: [], words: [], link: [] };
+    say(['Looking at ' + (list.length > 1 ? plural(list.length, 'file') : `“${list[0].name}”`) + '…']);
+    for (const file of list) {
+      const r = await identify(file), k = r.kind;
+      if (k === 'image' || k === 'photo') { const p = await goodPicture(file, k); if (p) got.pic.push(p); else bad.push(whyNot(k === 'image' ? 'badimage' : k, file.name)); }
+      else if (onlyPics) bad.push(KIND_NAMES[k] ? `“${file.name}” is a ${KIND_NAMES[k]}. Only photos can go here.` : whyNot(k, file.name));
+      else if (k === 'pdf') { if (!pdfs.concat(got.pdf).some(x => x.name === file.name && x.size === file.size)) got.pdf.push(file); }
+      else if (k === 'word') {
+        try { const w = await readWord(file); if (w.text || w.pictures.length) got.words.push({ file, ...w }); else bad.push(whyNot('noword', file.name)); } catch (e) { console.warn(e); bad.push(whyNot('badword', file.name)); }
+      } else if (k === 'text') got.words.push({ file, text: r.text, pictures: [], plain: true });
+      else if (k === 'webpage') {
+        const l = await readPage(file).catch(() => []), pg = l[0];
+        if (!pg) bad.push(whyNot(k, file.name));
+        else if (l.length > 1) bad.push(`“${file.name}” has ${l.length} posts in it. Close this and press “Bring in a folder” on the Patterns page to add them.`);
+        else {
+          const words = pg.caption || pg.text;
+          fill('title', pg.unnamed ? '' : pg.title); fill('designer', pg.designer); fill('tags', pg.tags.join(' '));
+          got.pic.push(...pg.pictures);
+          if (words) got.words.push({ file, text: words + (pg.url ? `\n\nFrom: ${pg.url}` : ''), pictures: [], plain: true, page: pg.insta ? 'a saved Instagram post' : 'a saved web page' });
+          else if (pg.url) got.link.push(pg.url);
+        }
+      } else if (k === 'link') got.link.push(r.url);
+      else bad.push(whyNot(k, file.name));
+    }
+    const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true });
+    if (got.pdf.length) {
+      pdfs.push(...got.pdf.sort(byName));
+      nameFrom(got.pdf[0]);
+      setKind('pdf');
+      good.push(got.pdf.length > 1 ? `${got.pdf.length} PDFs added, as parts of one pattern.` : `“${got.pdf[0].name}” is a PDF.`);
+      for (const w of got.words) bad.push(`“${w.file.name}” was left out, because the PDF is being used as the pattern.`);
+    } else for (const w of got.words) {
+      const what = w.page || (w.plain ? 'a text file' : 'a Word document'), n = w.pictures.length;
+      if (!w.page) nameFrom(w.file);
+      if (w.text) { useText(w.text); notes.push({ name: w.file.name, label: KIND_NAMES[w.page ? 'webpage' : w.plain ? 'text' : 'word'] + ', words are below', text: w.text }); }
+      const pictures = [];
+      for (const p of w.pictures) { const ok = await goodPicture(p, p.type === 'image/bmp' ? 'photo' : 'image'); if (ok) pictures.push(ok); else w.missed++; }
+      if (!w.text) setKind('image');
+      addPics(pictures);
+      good.push(`“${w.file.name}” is ${what}. ${w.text ? 'Its words' + (n ? ` and ${plural(pictures.length, 'picture')}` : '') + ' have been brought in.' : 'It only has pictures, so they’ve been brought in as photos.'}`);
+      if (!w.plain) good.push((w.tables ? 'It has a table, which will look plain here. ' : '') + 'Have a look through the words. If they don’t look right, save it as a PDF in Word and add that instead.');
+      if (w.missed) bad.push(`${plural(w.missed, 'picture')} in it couldn’t be brought in.`);
+    }
+    if (got.pic.length) {
+      if (!hasMain()) setKind('image');
+      addPics(got.pic.sort(byName));
+      if (!onlyPics && !f.designer.value.trim()) whoMade(got.pic[0]).then(w => { if (w?.designer && !f.designer.value.trim()) fill('designer', w.designer); });
+      if (!got.pdf.length && !got.words.length) nameFrom(got.pic[0]);
+      good.push(plural(got.pic.length, 'photo') + ' added.');
+    }
+    if (got.link.length && !got.pdf.length && !got.words.length) useLink(got.link[0], good);
+    if (!good.length && !bad.length) good.push('You’ve already added that one.');
+    say(good, bad);
+    draw();
+    touched();
+    if (bad.length) box.scrollIntoView({ block: 'nearest' });
+  }
+  const useLink = (u, good) => { f.url.value = u; setKind('link'); good.push('That’s a web address, so it’s been put in as a web page.'); };
+  const next = fn => (f.reading = (f.reading || Promise.resolve()).then(fn).catch(e => { console.error(e); say([], ['Something went wrong with that file. Please try again, or choose a different one.']); }));
+  const sink = {
+    tell: m => say([], [m]),
+    // one folder of pages is one pattern, named after the folder
+    folders: async entries => {
+      const dirs = entries.filter(x => x.isDirectory), list = (await filesIn(entries)).filter(x => !/(^|\/)(\.|desktop\.ini$|thumbs\.db$)/i.test(x.where));
+      if (dirs.length !== 1 || list.some(x => x.where.split('/').length > 2)) return say([], ['There’s more than one pattern in there. To add them all at once, close this and press “Bring in a folder” on the Patterns page.']);
+      if (!list.length) return say([], ['That folder is empty.']);
+      if (!onlyPics) { const t = tidy(dirs[0].name); fill('title', t.title); fill('designer', t.designer); fill('tags', t.tags.join(' ')); }
+      sink.files(list);
+    },
+    files: list => list.length && next(() => take(list)),
+    text: onlyPics ? null : t => t.trim() && next(() => {
+      const u = oneAddress(t), good = [];
+      if (u) useLink(u, good); else { useText(t.replace(/\r\n?/g, '\n').trim(), false); good.push('Your words have been put in below.'); }
+      say(good); draw(); touched();
+    }),
+  };
+  f.closest('dialog').sink = sink;
+  box.addEventListener('change', e => { if (e.target.matches('[data-choose]')) { const l = [...e.target.files]; e.target.value = ''; sink.files(l); } });
+  box.addEventListener('click', e => {
+    if (e.target.closest('[data-paste]')) return pasteButton(sink, m => say([], [m]));
+    const cut = e.target.closest('[data-cut]')?.dataset.cut;
+    if (!cut) return;
+    const i = +cut.replace(/\D/g, '');
+    if (cut.startsWith('pdf')) pdfs.splice(i, 1);
+    else if (cut.startsWith('pic')) URL.revokeObjectURL(pics.splice(i, 1)[0].url);
+    else { const [n] = notes.splice(i, 1); f.text.value = f.text.value.replace(n.text, () => '').trim(); }
+    say([]); draw(); touched();
+    q('[data-choose]').focus({ preventScroll: true });
+  });
+  if (!onlyPics) f.addEventListener('change', e => { if (e.target.name === 'stype') draw(); });
+  f.addEventListener('formdata', e => {
+    const k = kind(), put = (n, l) => l.forEach(x => e.formData.append(n, x));
+    if (k === 'pdf') put('pdf', pdfs);
+    put(onlyPics ? 'photos' : k === 'image' ? 'images' : 'extras', pics.map(x => x.file));
+  });
+  f.closest('dialog').addEventListener('close', () => pics.forEach(x => URL.revokeObjectURL(x.url)));
 }
 
 /* =========================================================
@@ -340,6 +631,7 @@ async function route(keepScroll = false) {
   current = { name, id };
   keepAwake();
   view.onclick = view.onchange = view.oninput = view.onsubmit = null;
+  pageSink = null;
   await fn(id);
   if (mine !== renderNo) return;
   hydrate(view);
@@ -526,16 +818,14 @@ routes.patterns = async function viewPatterns() {
 /* ---------- pattern form ---------- */
 function patternForm(p = {}) {
   const src = p.source || { type: 'pdf' };
-  return `
+  return `${dropHtml()}
   <label>Name<input name="title" required value="${esc(p.title)}" placeholder="e.g. Little Bunny"></label>
   <fieldset><legend>What kind of pattern is it?</legend><div class="choice">
     ${[['pdf', 'PDF'], ['image', 'Photos'], ['link', 'Web page'], ['text', 'Typed'], ['none', 'Add later']].map(([k, v]) =>
       `<label><input type="radio" name="stype" value="${k}" ${src.type === k ? 'checked' : ''}>${v}</label>`).join('')}
   </div></fieldset>
-  <div data-for="pdf"><label>Choose the PDF<input type="file" name="pdf" accept="application/pdf,.pdf" multiple></label>
-    <p class="hint">${pdfList(src).length ? `Leave empty to keep the current ${plural(pdfList(src).length, 'PDF')}.` : 'Pick several if the pattern comes in parts.'}</p></div>
-  <div data-for="image"><label>Choose the photos<input type="file" name="images" accept="image/*" multiple></label>
-    <p class="hint">${src.type === 'image' && src.fileIds?.length ? `Leave empty to keep the current ${plural(src.fileIds.length, 'page')}.` : 'You can pick several photos for a multi-page pattern.'}</p></div>
+  <div data-for="pdf"><p class="hint">${pdfList(src).length ? `The current ${plural(pdfList(src).length, 'PDF')} will stay, unless you add a new one at the top.` : 'Add the PDF at the top. If the pattern comes in parts, add them all.'}</p></div>
+  <div data-for="image"><p class="hint">${src.type === 'image' && src.fileIds?.length ? `The current ${plural(src.fileIds.length, 'page')} will stay, unless you add new photos at the top.` : 'Add the photos at the top. You can add several for a pattern with a few pages.'}</p></div>
   <div data-for="link"><label>Web address<input name="url" inputmode="url" autocapitalize="off" value="${esc(src.url)}" placeholder="e.g. www.ravelry.com/patterns/…"></label></div>
   <div data-for="text"><label>Pattern text<textarea name="text" rows="8" placeholder="Paste or type the pattern here">${esc(src.text)}</textarea></label></div>
   <label>Designer or shop<input name="designer" value="${esc(p.designer)}" placeholder="Leave empty if you’re not sure"></label>
@@ -565,12 +855,12 @@ const checkPatternForm = old => async fd => {
   const type = fd.get('stype'), src = old?.source || {};
   if (type === 'pdf') {
     const fs = fd.getAll('pdf').filter(f => f && f.name);
-    if (!fs.length && !pdfList(src).length) return 'Choose the PDF file, or pick “Add later” if you don’t have it yet.';
+    if (!fs.length && !pdfList(src).length) return 'Add the PDF in the box at the top, or pick “Add later” if you don’t have it yet.';
     for (const f of fs) if (!await isPdf(f)) return `“${f.name}” isn’t a PDF, or it’s damaged. Choose a different file.`;
   }
   if (type === 'image') {
     const fs = fd.getAll('images').filter(f => f && f.name);
-    if (!fs.length && !(src.type === 'image' && src.fileIds?.length)) return 'Choose the photos, or pick “Add later” if you don’t have them yet.';
+    if (!fs.length && !(src.type === 'image' && src.fileIds?.length)) return 'Add the photos in the box at the top, or pick “Add later” if you don’t have them yet.';
     for (const f of fs) try { (await createImageBitmap(f)).close(); } catch { return `“${f.name}” can’t be opened as a picture. Choose a JPG or PNG.`; }
   }
   if (type === 'link' && !webAddress(fd.get('url'))) return 'That web address doesn’t look right. It should be something like www.ravelry.com/patterns';
@@ -588,6 +878,13 @@ async function savePattern(p, fd) {
   const added = [];
   try {
     const old = await applyPatternForm(c, fd, added);
+    const extras = fd.getAll('extras').filter(f => f && f.size);
+    if (extras.length) {
+      const ids = await storePhotos(extras);
+      added.push(...ids);
+      (c.photos ||= []).push(...ids);
+      if (!c.thumb && (c.thumb = await makeThumb(extras[0]))) added.push(c.thumb); // a cover for patterns that are words or a web page
+    }
     await save('patterns', c);
     for (const id of old) await deleteFile(id); // the old files only go once the new version is safely saved
   } catch (e) { for (const id of added) await deleteFile(id).catch(() => {}); throw e; }
@@ -621,7 +918,7 @@ async function applyPatternForm(p, fd, added) {
   const newFiles = [...(src.fileIds || [])].filter(Boolean);
   for (const id of oldFiles) if (!newFiles.includes(id)) drop.push(id);
   if (JSON.stringify(old) !== JSON.stringify(src)) p.view = {}; // new pattern file: start the reading place again
-  if (newFirst || !newFiles.length) {
+  if (newFirst || old.type !== type) {
     if (p.thumb) drop.push(p.thumb);
     p.thumb = newFirst ? await makeThumb(newFirst) : null;
     if (p.thumb) added.push(p.thumb);
@@ -631,7 +928,7 @@ async function applyPatternForm(p, fd, added) {
 }
 async function addPattern() {
   const p = { id: uid(), created: Date.now(), status: 'want', notes: [], photos: [], counter: { row: 0 }, view: {} };
-  const r = await openModal('Add a pattern', patternForm(), { onOpen: wireSourceToggle, guard: true, check: checkPatternForm(p), save: ({ fd }) => savePattern(p, fd) });
+  const r = await openModal('Add a pattern', patternForm(), { onOpen: f => { wireSourceToggle(f); wireDrop(f); }, guard: true, check: checkPatternForm(p), save: ({ fd }) => savePattern(p, fd) });
   if (r) location.hash = '#/pattern/' + p.id;
 }
 
@@ -647,7 +944,8 @@ function notesHtml(p) {
 }
 function photosHtml(list) {
   return list.map((f, k) => `<button class="photo" data-photo="${f}" aria-label="Photo ${k + 1}, press to see it bigger"><img data-file="${f}" alt=""></button>`).join('') +
-    '<label class="photo add">Add a photo<input type="file" accept="image/*" multiple data-act="addphoto" class="sr"></label>';
+    '<label class="photo add">Add a photo<input type="file" accept="image/*" multiple data-act="addphoto" class="sr"></label>' +
+    (canPaste() ? '<button type="button" class="photo add" data-act="pastephoto">Paste a photo</button>' : '');
 }
 function hasPatternContent(s) {
   return pdfList(s).length || (s.type === 'image' && s.fileIds?.length) || (s.type === 'text' && s.text?.trim());
@@ -911,6 +1209,11 @@ routes.pattern = async function viewPattern(id) {
   keepAwake();
   const refreshNotes = () => { $('#notes').innerHTML = notesHtml(p); $('#noteCount').textContent = `(${p.notes.length})`; };
   const refreshPhotos = () => { $('#photos').innerHTML = photosHtml(p.photos); hydrate($('#photos')); };
+  const photos = pageSink = photoSink(async fs => {
+    p.photos.push(...await storePhotos(fs));
+    await save('patterns', p);
+    if (isCurrent()) refreshPhotos();
+  });
   const buzz = () => { if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(12); };
   const setRow = n => {
     const up = n > p.counter.row;
@@ -926,7 +1229,7 @@ routes.pattern = async function viewPattern(id) {
   const editPattern = async () => {
     flushView?.();
     const r = await openModal('Change pattern details', patternForm(p), {
-      onOpen: wireSourceToggle, guard: true, check: checkPatternForm(p),
+      onOpen: f => { wireSourceToggle(f); wireDrop(f, { source: src }); }, guard: true, check: checkPatternForm(p),
       save: async ({ fd }) => {
         if (losesPattern(p, fd) && !await confirmBox('Replace the pattern?', 'The pattern saved here now will be removed from the app. Your notes, photos and row count stay.', 'Replace it')) return false;
         await savePattern(p, fd);
@@ -1029,6 +1332,7 @@ routes.pattern = async function viewPattern(id) {
       await save('patterns', p); refreshNotes();
       return;
     }
+    if (act === 'pastephoto') return photos.paste();
     if (b.dataset.photo) {
       const fid = b.dataset.photo;
       lightbox(fid, { onDelete: () => withUndo('Photo deleted', () => update('patterns', p, c => { c.photos = c.photos.filter(x => x !== fid); }), () => update('patterns', byId('patterns', id), c => { c.photos.push(fid); }), [fid]) });
@@ -1043,14 +1347,8 @@ routes.pattern = async function viewPattern(id) {
     }
     if (e.target.dataset.act === 'addphoto') {
       const fs = [...e.target.files];
-      if (!fs.length) return;
-      const ids = await storePhotos(fs);
-      if (!ids.length) return refreshPhotos();
-      p.photos.push(...ids);
-      await save('patterns', p);
-      if (!isCurrent()) return;
-      refreshPhotos();
-      if (ids.length === fs.length) toast(plural(ids.length, 'photo') + ' added');
+      e.target.value = '';
+      if (fs.length) await photos.files(fs);
     }
   };
   view.oninput = e => { if (e.target.closest('.note-add') && e.target.name === 'text') noteDrafts[id] = e.target.value; };
@@ -1118,7 +1416,7 @@ function itemForm(i = {}) {
   <label>Name<input name="name" required value="${esc(i.name)}" placeholder="e.g. Pink bunny"></label>
   <label>Which pattern did you use?<select name="patternId"><option value="">None of these</option>
     ${S.patterns.map(p => `<option value="${p.id}" ${i.patternId === p.id ? 'selected' : ''}>${esc(p.title)}</option>`).join('')}</select></label>
-  ${i.id ? '' : '<label>Photos<input type="file" name="photos" accept="image/*" multiple></label>'}
+  ${i.id ? '' : `<p class="as-label">Photos</p>${dropHtml(true)}`}
   <label>Colours<input name="colours" value="${esc(i.colours)}" placeholder="e.g. pastel pink, cream, black eyes"></label>
   <fieldset><legend>Yarn used</legend><div class="yarn-rows">${yarns.map(yarnRow).join('')}</div>
     <button type="button" class="btn" data-add-yarn>Add another yarn</button></fieldset>
@@ -1162,7 +1460,7 @@ function readItemForm(i, fd) {
 async function addItem(preset = {}, title = 'Add a finished plushie') {
   const id = uid();
   const r = await openModal(title, itemForm(preset), {
-    onOpen: wireYarns, guard: true,
+    onOpen: f => { wireYarns(f); wireDrop(f, { pics: true }); }, guard: true,
     save: async ({ fd }) => {
       const i = { id, created: Date.now(), status: 'home', sellerId: null, photos: [], history: [] };
       readItemForm(i, fd);
@@ -1368,6 +1666,7 @@ routes.item = async function viewItem(id) {
       const from = sellerName(i.sellerId);
       return withUndo('Back with you', () => update('items', i, c => { c.status = 'home'; c.sellerId = null; c.givenDate = null; addHist(c, today(), `Given back by ${from}`); }), () => save('items', i));
     }
+    if (act === 'pastephoto') return photos.paste();
     if (b.dataset.photo) {
       const fid = b.dataset.photo;
       lightbox(fid, { onDelete: () => withUndo('Photo deleted', () => update('items', i, c => { c.photos = c.photos.filter(x => x !== fid); }), () => update('items', byId('items', id), c => { c.photos.push(fid); }), [fid]) });
@@ -1376,11 +1675,13 @@ routes.item = async function viewItem(id) {
   view.onchange = async e => {
     if (e.target.dataset.act !== 'addphoto') return;
     const fs = [...e.target.files];
-    if (!fs.length) return;
-    const ids = await storePhotos(fs);
-    if (ids.length) await update('items', i, c => { c.photos.push(...ids); });
-    rerender();
+    if (fs.length) await photos.files(fs);
   };
+  const photos = pageSink = photoSink(async fs => {
+    const ids = await storePhotos(fs);
+    await update('items', byId('items', id), c => { c.photos.push(...ids); });
+    if (current.name === 'item' && current.id === id) rerender();
+  });
 };
 
 /* =========================================================
@@ -1594,157 +1895,324 @@ function progressBox(title) {
   return box;
 }
 
-const IMPORTABLE = /\.(pdf|png|jpe?g|webp)$/i;
+/* what's in a folder that was dropped */
+async function filesIn(entries) {
+  const out = [];
+  async function walk(e, path) {
+    if (e.isFile) { const f = await new Promise(r => e.file(r, () => r(null))); if (f) { f.where = path + f.name; out.push(f); } return; }
+    const reader = e.createReader();
+    for (;;) {
+      const some = await new Promise(r => reader.readEntries(r, () => r([])));
+      if (!some.length) break;
+      for (const x of some) await walk(x, path + e.name + '/');
+    }
+  }
+  for (const e of entries) await walk(e, '');
+  return out;
+}
 const partLabel = p => p.replace(/^P(?=\d)/, 'Part ').replace(/^Part\s*/i, 'Part ');
+const whereIs = f => f.webkitRelativePath || f.where || f.name;
+const folderOf = p => p.slice(0, p.lastIndexOf('/') + 1);
 
 function chooseImport() {
   return openModal('Bring in patterns', `
-    <p>Pick the folder your patterns are in. You’ll see a list of what was found before anything is added.</p>
-    <p class="hint">Your folder isn’t changed. If you’re asked “Upload files to this site?”, say yes. The files stay on this device.</p>
+    <p>Pick the folder your patterns are in<span class="for-mouse">, or drag it onto this box</span>. You’ll see a picture and name for each one before anything is added.</p>
+    <p class="hint">It takes PDFs, photos, Word files, saved web pages and saved Instagram posts. Your folder isn’t changed. If you’re asked “Upload files to this site?”, say yes. The files stay on this device.</p>
     <div class="stack" style="margin-top:1rem">
       <label class="btn primary big">Choose a folder<input type="file" webkitdirectory multiple class="sr" data-imp></label>
-      <label class="btn big">Choose some files<input type="file" accept="application/pdf,.pdf,image/*" multiple class="sr" data-imp></label>
+      <label class="btn big">Choose some files<input type="file" multiple class="sr" data-imp></label>
     </div>`, {
     ok: '',
-    onOpen: f => f.addEventListener('change', e => {
-      if (!e.target.matches('[data-imp]') || !e.target.files.length) return;
-      const files = [...e.target.files];
-      f.closest('dialog').forceClose();
-      importPatterns(files);
-    }),
+    onOpen: f => {
+      const go = files => { if (!files.length) return toast('That folder is empty'); f.closest('dialog').forceClose(); importPatterns(files); };
+      f.closest('dialog').sink = { files: go, folders: async entries => go(await filesIn(entries)) };
+      f.addEventListener('change', e => { if (e.target.matches('[data-imp]') && e.target.files.length) go([...e.target.files]); });
+    },
   });
 }
 
-async function importPatterns(fileList) {
-  const files = [...fileList].filter(f => IMPORTABLE.test(f.name) && f.size > 0);
-  if (!files.length) return toast('No PDFs or pictures found there');
-  navigator.storage?.persist?.().catch(() => {}); // ask the browser never to clear this app's storage
+const IG_OTHER = /(^|\/)(liked_|post_comments|reels_comments|comments|ads_|your_topics|messages\/|inbox\/|followers|following|login_|logged_|account_|personal_|device|story_|polls|quizzes|link_history|recently_viewed|posts_viewed|videos_watched|suggested)/i;
+const DULL_FOLDER = /^(media|posts|images?|photos?|pictures|downloads?|saved|other|reels|stories|files|desktop|documents|dcim|camera|\d+.*)$/i;
 
-  /* 1. find exact copies (in the folder, and patterns already in the app) */
-  const prog = progressBox('Checking your patterns…');
+async function importPatterns(fileList) {
+  navigator.storage?.persist?.().catch(() => {}); // ask the browser never to clear this app's storage
+  const prog = progressBox('Looking at your files…');
+  const left = [], found = { pdf: [], image: [], word: [], text: [], link: [], webpage: [] };
+  const byPath = new Map(fileList.map(f => [whereIs(f).toLowerCase(), f]));
+  const pages = fileList.filter(f => /\.html?$/i.test(f.name)).map(f => whereIs(f).toLowerCase());
+  // the pictures and scripts a browser saves next to a page belong to that page
+  const pageFolders = new Set(pages.map(p => p.replace(/\.html?$/, '')).flatMap(p => [p + '_files/', p + '-dateien/', p + '_archivos/', p + '_fichiers/', p + '.files/']));
+  const partOfPage = p => { const s = p.toLowerCase().split('/'); return s.some((_, i) => i && pageFolders.has(s.slice(0, i).join('/') + '/')); };
+  const HIDDEN = /(^|\/)(\.|~\$|desktop\.ini$|thumbs\.db$|__macosx\/)/i;
+
+  /* 1. work out what each file is */
+  let n = 0;
+  for (const f of fileList) {
+    if (prog.stopped) return prog.close();
+    prog.set(n++, fileList.length, `Looking at your files… ${n} of ${fileList.length}`, f.name);
+    const p = whereIs(f);
+    if (HIDDEN.test(p) || partOfPage(p)) continue;
+    const r = await identify(f).catch(() => ({ kind: 'unreadable' }));
+    const k = r.kind === 'photo' ? 'image' : r.kind;
+    if (found[k]) found[k].push({ file: f, ...r, path: p }); else left.push(whyNot(k, f.name));
+  }
+
+  /* 2. read the web pages and Instagram files */
+  const rows = [], usedPics = new Set();
+  const haveUrl = new Set(S.patterns.filter(p => p.source?.type === 'link').map(p => p.source.url)), haveName = new Set(S.patterns.flatMap(p => p.importedFrom || []));
+  n = 0;
+  for (const { file, path } of found.webpage) {
+    if (prog.stopped) return prog.close();
+    prog.set(n++, found.webpage.length, `Reading web pages… ${n} of ${found.webpage.length}`, file.name);
+    if (IG_OTHER.test(path)) { left.push(`“${file.name}” is a part of your Instagram download that doesn’t have patterns in it.`); continue; }
+    const dir = folderOf(path);
+    const find = src => {
+      let s = src.split(/[?#]/)[0];
+      try { s = decodeURIComponent(s); } catch { /* use it as it is */ }
+      const join = base => { const out = []; for (const x of (base + s).split('/')) if (x === '..') out.pop(); else if (x && x !== '.') out.push(x); return out.join('/').toLowerCase(); };
+      let f = null;
+      for (let d = dir; !f; d = folderOf(d.slice(0, -1))) { f = byPath.get(join(d)); if (!d) break; } // Instagram's addresses start from the top folder of the download
+      return f || null;
+    };
+    let list = [];
+    try { list = await readPage(file, find); } catch (e) { console.warn(e); }
+    if (!list.length) left.push(whyNot('webpage', file.name));
+    for (const x of list) {
+      x.pictures.forEach(p => usedPics.add(p));
+      const from = list.length > 1 ? `${file.name}#${x.url || x.title}` : file.name, dup = !!(x.url && haveUrl.has(x.url)) || haveName.has(from);
+      if (x.url) haveUrl.add(x.url);
+      rows.push({ type: 'page', files: [], page: x, from, title: x.title, designer: x.designer, tags: x.tags, dup, checked: !dup, poor: x.unnamed,
+        what: `${x.insta ? 'Instagram post' : 'Web page'}${x.when ? ', ' + x.when : ''}`, note: dup ? 'Already in the app or this list' : '' });
+    }
+  }
+
+  /* 3. find exact copies (in the folder, and patterns already in the app) */
+  const files = [...found.pdf, ...found.image.filter(x => !usedPics.has(x.file))];
   const owner = {};
   for (const p of S.patterns) for (const id of [...pdfList(p.source), ...(p.source?.type === 'image' ? p.source.fileIds || [] : [])]) owner[id] = p.title;
   const existing = (await db.rawAll('files')).filter(f => owner[f.id]);
   const sizeCount = {};
-  for (const f of files) sizeCount[f.size] = (sizeCount[f.size] || 0) + 1;
+  for (const { file: f } of files) sizeCount[f.size] = (sizeCount[f.size] || 0) + 1;
   for (const f of existing) { const sz = f.size ?? f.blob.size; sizeCount[sz] = (sizeCount[sz] || 0) + 1; }
-  const messy = n => (/ copy\./i.test(n) ? 2 : 0) + (/\(\d+\)/.test(n) ? 1 : 0);
+  const messy = x => (/ copy\./i.test(x) ? 2 : 0) + (/\(\d+\)/.test(x) ? 1 : 0);
   // of identical copies, keep the cleanest name ("copy"/"(1)" lose), then the most descriptive (longest)
-  files.sort((a, b) => messy(a.name) - messy(b.name) || b.name.length - a.name.length || a.name.localeCompare(b.name));
+  files.sort((a, b) => messy(a.file.name) - messy(b.file.name) || b.file.name.length - a.file.name.length || a.file.name.localeCompare(b.file.name));
   const seen = new Map();
   for (const f of existing) {
     const sz = f.size ?? f.blob.size;
     if (sizeCount[sz] < 2) continue;
     if (!f.hash) { f.hash = await sha256(f.blob); f.size = sz; await db.put('files', f); }
-    seen.set(f.hash, `already in the app as “${owner[f.id]}”`);
+    seen.set(f.hash, { why: `already in the app as “${owner[f.id]}”`, app: true });
   }
   const items = [];
   for (let k = 0; k < files.length; k++) {
-    if (prog.stopped) { prog.close(); return; }
-    const f = files[k];
-    let hash = null, dupOf = null;
+    if (prog.stopped) return prog.close();
+    const { file: f, kind, path } = files[k];
+    let hash = null, dupOf = null, inApp = false;
+    const dir = folderOf(path), above = dir.slice(0, -1).split('/'), last = above.at(-1), poor = poorName(f.name);
+    const folder = above.length > 1 && last && !DULL_FOLDER.test(last) && !poorName(last) ? last : '';
     if (sizeCount[f.size] > 1) {
       prog.set(k, files.length, `Looking for copies… ${k + 1} of ${files.length}`, f.name);
       hash = await sha256(f);
-      if (seen.has(hash)) dupOf = seen.get(hash);
-      else seen.set(hash, `same file as “${f.name}”`);
+      const s = seen.get(hash);
+      // the same page can belong to two patterns, so between folders of pages it isn't a copy
+      if (s && (s.app || !(poor && folder && kind !== 'pdf') || s.dir === dir)) { dupOf = s.why; inApp = !!s.app; }
+      if (!s) seen.set(hash, { why: `same file as “${f.name}”`, dir });
     }
-    items.push({ file: f, hash, dupOf, t: tidy(f.name) });
+    items.push({ file: f, kind, path, dir, folder, hash, dupOf, inApp, poor, shot: shotInfo(f.name), t: tidy(f.name) });
   }
   prog.close();
 
-  /* 2. join multi-part patterns, tidy names */
-  const rows = [];
-  const groups = new Map();
-  for (const it of items) if (!it.dupOf && it.t.groupKey) { if (!groups.has(it.t.groupKey)) groups.set(it.t.groupKey, []); groups.get(it.t.groupKey).push(it); }
-  const grouped = new Set();
-  for (const list of groups.values()) {
-    if (list.length < 2) continue;
+  /* 4. join multi-part patterns, and photos with no names that sit in a folder that has one */
+  const groups = new Map(), grouped = new Set();
+  const put = (key, it) => { if (!groups.has(key)) groups.set(key, []); groups.get(key).push(it); };
+  // loose screenshots: ones taken within a minute of each other in the same app are pages of one post
+  const loose = items.filter(it => it.poor && !it.folder && !it.dupOf && it.shot?.timed).sort((a, b) => a.dir.localeCompare(b.dir) || a.shot.at - b.shot.at);
+  let burst = 0;
+  loose.forEach((it, k) => { const was = loose[k - 1]; if (!was || was.dir !== it.dir || was.shot.app !== it.shot.app || it.shot.at - was.shot.at > 60000) burst++; it.burst = burst; });
+  // she may have picked one pattern's own folder: then everything is directly in it
+  const root = items[0]?.dir.slice(0, -1);
+  if (root && !root.includes('/') && !rows.length && items.every(it => it.dir === root + '/' && it.poor && it.kind !== 'pdf') && burst <= 1 && !DULL_FOLDER.test(root) && !poorName(root)) items.forEach(it => { it.folder = root; });
+  for (const it of items) {
+    if (it.poor && it.kind !== 'pdf' && it.folder) { if (!it.dupOf || it.inApp) put('folder:' + it.dir, it); } else if (it.dupOf) continue;
+    else if (it.burst) put('burst:' + it.burst, it);
+    else if (it.t.groupKey) put(`${it.kind === 'pdf' ? 'pdf' : 'image'}:${it.t.groupKey}`, it);
+  }
+  for (const [key, list] of groups) {
+    const folder = key.startsWith('folder:'), shots = key.startsWith('burst:');
+    if (list.length < 2 && !folder && !shots) continue;
     list.sort((a, b) => a.file.name.localeCompare(b.file.name, undefined, { numeric: true }));
     list.forEach(x => grouped.add(x));
-    rows.push({ files: list.map(x => x.file), hashes: list.map(x => x.hash), title: list[0].t.title, designer: list[0].t.designer,
-      tags: [...new Set(list.flatMap(x => x.t.tags))], note: `${list.length} parts joined into one pattern`, checked: true });
+    const t = folder ? tidy(list[0].folder) : shots ? { title: '', designer: '', tags: [] } : list[0].t, dup = folder && list.every(x => x.inApp), shot = list[0].shot;
+    const day = shot?.at ? new Date(shot.at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+    const row = { type: list[0].kind === 'pdf' ? 'pdf' : 'image', files: list.map(x => x.file), hashes: list.map(x => x.hash), title: t.title, designer: t.designer, poor: shots, shot, day,
+      tags: [...new Set((folder || shots ? [t] : list.map(x => x.t)).flatMap(x => x.tags))], checked: !dup, dup,
+      what: folder || shots ? [plural(list.length, 'page'), shot && `${shot.app ? shot.app + ' ' : ''}screenshot${list.length > 1 ? 's' : ''}${day ? ' from ' + day : ''}`].filter(Boolean).join(', ') : '',
+      note: dup ? 'Already in the app' : folder ? '' : `${list.length} ${shots ? 'screenshots taken together' : 'parts'} joined into one pattern` };
+    if (shots && list.length === 1) row.note = '';
+    // photos sitting next to the one PDF in a pattern's own folder go with that PDF
+    const pdfs = folder ? items.filter(x => x.kind === 'pdf' && x.dir === list[0].dir && !x.dupOf) : [];
+    if (pdfs.length === 1 && !dup) Object.assign(row, { type: 'pdf', extra: row.files, files: [pdfs[0].file], hashes: [pdfs[0].hash], shot: null, what: `PDF and ${plural(list.length, 'photo')}` }), grouped.add(pdfs[0]);
+    rows.push(row);
   }
   for (const it of items) {
     if (grouped.has(it)) continue;
-    const t = it.t;
-    rows.push({ files: [it.file], hashes: [it.hash], title: t.title + (t.part && !it.dupOf ? ` (${partLabel(t.part)})` : ''), designer: t.designer,
-      tags: t.tags, note: it.dupOf ? `Exact copy – ${it.dupOf}` : '', checked: !it.dupOf, dup: !!it.dupOf });
+    const t = it.poor && it.folder ? tidy(it.folder) : it.t;
+    rows.push({ type: it.kind === 'pdf' ? 'pdf' : 'image', files: [it.file], hashes: [it.hash], poor: it.poor && !it.folder, title: it.poor && !it.folder ? '' : t.title + (t.part && !it.dupOf ? ` (${partLabel(t.part)})` : ''), designer: t.designer,
+      tags: t.tags, shot: it.shot, note: it.dupOf ? `Exact copy – ${it.dupOf}` : '', checked: !it.dupOf, dup: !!it.dupOf });
   }
+  for (const k of ['word', 'text', 'link']) for (const x of found[k]) {
+    const f = x.file, t = tidy(f.name.replace(/\.(docx?|txt|text|md|url)$/i, '')), poor = poorName(f.name), dup = haveName.has(f.name);
+    rows.push({ type: k, files: [f], text: x.text, url: x.url, poor, title: poor ? '' : t.title, designer: t.designer, tags: t.tags, what: KIND_NAMES[k], dup, checked: !dup, note: dup ? 'Already in the app' : '' });
+  }
+  if (!rows.length) return openModal('No patterns found', `<p>There was nothing in there the app could use.</p>${leftHtml(left)}`, { ok: '', cancel: 'Close' });
+
   // same name, different file: number them so they can be told apart
   const have = new Set(S.patterns.map(p => p.title.toLowerCase()));
   const count = {};
-  rows.sort((a, b) => (a.dup ? 1 : 0) - (b.dup ? 1 : 0) || a.title.localeCompare(b.title));
+  rows.sort((a, b) => (a.dup ? 1 : 0) - (b.dup ? 1 : 0) || (a.title ? 0 : 1) - (b.title ? 0 : 1) || a.title.localeCompare(b.title));
   for (const r of rows) {
-    if (r.dup) continue;
+    if (r.dup || !r.title) continue;
     const key = r.title.toLowerCase();
     count[key] = (count[key] || 0) + 1;
-    if (count[key] > 1) { r.title += ' ' + count[key]; r.note = 'Same name as another pattern but a different file – check if you need both'; }
-    else if (have.has(key)) r.note = 'You already have a pattern with this name (different file)';
+    if (count[key] > 1) { r.title += ' ' + count[key]; r.note ||= 'Same name as another pattern but a different file – check if you need both'; }
+    else if (have.has(key)) r.note ||= 'You already have a pattern with this name (different file)';
   }
 
-  /* 3. let the user check the list */
+  /* 5. let the user check the list, with a picture and any details found inside each file */
   const nDup = rows.filter(r => r.dup).length;
   const copies = `${nDup} exact ${nDup === 1 ? 'copy' : 'copies'}`;
+  let closed = false;
+  const urls = [];
   const r = await openModal('Check your patterns', `
-    <p>${plural(rows.length - nDup, 'pattern')} to add${nDup ? `, ${copies} left out` : ''}. Change any names you like, then press the pink button.</p>
+    <p>${plural(rows.length - nDup, 'pattern')} to add${nDup ? `, ${copies} left out` : ''}. Press a picture to see it bigger. Change any names you like, then press the pink button.</p>
+    <p class="hint" role="status" data-look></p>
+    ${leftHtml(left)}
     ${nDup ? `<label class="check"><input type="checkbox" data-showdup> Show the ${copies} too</label>` : ''}
     <div class="imp-list">${rows.map((row, i) => `
       <div class="imp-row${row.dup ? ' dup' : ''}" data-i="${i}" ${row.dup ? 'hidden' : ''}>
         <input type="checkbox" class="imp-check" ${row.checked ? 'checked' : ''} aria-label="Import this">
+        <button type="button" class="imp-pic" data-big aria-label="See it bigger" disabled><span>Looking…</span></button>
         <div class="imp-fields">
-          <input data-f="title" value="${esc(row.title)}" aria-label="Name">
+          <input data-f="title" value="${esc(row.title)}" placeholder="${row.title ? 'Name' : 'Looking for a name…'}" aria-label="Name">
           <div class="row2"><input data-f="designer" value="${esc(row.designer)}" placeholder="Designer" aria-label="Designer">
             <input data-f="tags" value="${esc(row.tags.join(' '))}" placeholder="Kind, e.g. bunny" aria-label="Kind of pattern"></div>
-          <div class="hint">${row.files.map(f => `${esc(f.name)} <span class="muted">(${fmtSize(f.size)})</span>`).join('<br>')}
-            ${row.note ? `<br><b class="${row.dup ? 'muted' : 'warn-text'}">${esc(row.note)}</b>` : ''}</div>
+          <div class="hint">${[row.what && esc(row.what), row.page?.url && `<a href="${esc(row.page.url)}" target="_blank" rel="noopener">Open it to have a look</a>`, ...(row.what && row.type !== 'word' && row.type !== 'text' ? [] : row.files.map(f => `${esc(f.name)} <span class="muted">(${fmtSize(f.size)})</span>`))].filter(Boolean).join('<br>')}
+            ${row.page?.caption ? `<span class="imp-cap">${esc(row.page.caption.slice(0, 220))}</span>` : ''}
+            <b class="${row.dup ? 'muted' : 'warn-text'}" data-note>${esc(row.note)}</b></div>
         </div>
       </div>`).join('')}</div>`, {
     ok: 'Add', wide: true, guard: true,
     onOpen: f => {
-      const btn = f.querySelector('[type=submit]');
-      const upd = () => { const n = $$('.imp-check', f).filter(c => c.checked).length; btn.textContent = `Add ${plural(n, 'pattern')}`; btn.disabled = !n; };
+      const btn = f.querySelector('[type=submit]'), els = $$('.imp-row', f);
+      const upd = () => { const c = $$('.imp-check', f).filter(x => x.checked).length; btn.textContent = `Add ${plural(c, 'pattern')}`; btn.disabled = !c; };
       f.addEventListener('change', e => {
         if (e.target.matches('[data-showdup]')) $$('.imp-row.dup', f).forEach(el => { el.hidden = !e.target.checked; });
         upd();
       });
+      f.addEventListener('click', e => {
+        const row = rows[e.target.closest('[data-big]')?.closest('.imp-row').dataset.i];
+        if (row?.pic) lightbox('', { src: row.pic });
+      });
       upd();
+      // look inside them one at a time, the ones on screen first
+      const near = new Set(), todo = new Set(rows.keys()), total = rows.length - nDup;
+      const watch = new IntersectionObserver(es => es.forEach(e => { const i = +e.target.dataset.i; if (e.isIntersecting) near.add(i); else near.delete(i); }), { root: f.querySelector('.modal-body'), rootMargin: '200px' });
+      els.forEach(el => watch.observe(el));
+      const show = (el, row) => {
+        const b = el.querySelector('.imp-pic');
+        if (row.pic) { /* already there */ } else if (row.look.thumb) { row.pic = URL.createObjectURL(row.look.thumb); urls.push(row.pic); b.innerHTML = `<img src="${row.pic}" alt="">`; b.disabled = false; } else b.innerHTML = `<span>${row.page ? 'No picture saved with it' : 'No picture'}</span>`;
+        for (const k of ['title', 'designer', 'tags']) {
+          const inp = el.querySelector(`[data-f=${k}]`), v = k === 'tags' ? row.look.tags.join(' ') : row.look[k];
+          if (!inp.value.trim() && v && document.activeElement !== inp) inp.value = v;
+        }
+        if (row.look.bad) { el.querySelector('.imp-check').checked = false; upd(); }
+        const t = el.querySelector('[data-f=title]');
+        if (!t.value.trim()) t.placeholder = 'Type a name';
+        const note = row.look.bad || row.note || (row.look.unread ? '' : !t.value.trim() ? 'No name found. Look at the picture, then type one.' : row.poor && row.files.length ? 'Name found inside the file. Check it’s right.' : '');
+        el.querySelector('[data-note]').textContent = note;
+      };
+      (async () => {
+        await new Promise(r => setTimeout(r, 60)); // let the list appear and the observer see what's on screen
+        const next = set => [...near].filter(x => set.has(x) && !els[x].hidden).sort((a, b) => a - b)[0] ?? [...set].find(x => !rows[x].dup);
+        const toRead = new Set();
+        let done = 0, read = 0;
+        while ((todo.size || toRead.size) && !closed) {
+          const i = next(todo), j = i === undefined ? next(toRead) : undefined;
+          if (i !== undefined) { // pictures first
+            todo.delete(i);
+            await lookInside(rows[i]);
+            if (closed) break;
+            show(els[i], rows[i]);
+            if (rows[i].look.unread) toRead.add(i);
+            if (!rows[i].dup) done++;
+          } else if (j !== undefined) { // then the writing in screenshots, which is slower
+            toRead.delete(j);
+            await readInside(rows[j]);
+            if (closed) break;
+            show(els[j], rows[j]);
+            read++;
+          } else { await new Promise(r => setTimeout(r, 400)); continue; } // only hidden copies left
+          f.querySelector('[data-look]').textContent = done < total ? `Finding pictures: ${done} of ${total}.` : toRead.size ? `Reading who made them: ${read} of ${read + toRead.size}. You don’t have to wait, it’ll finish when you press Add.` : '';
+        }
+        watch.disconnect();
+      })().catch(console.error);
+      f.closest('dialog').addEventListener('close', () => { closed = true; urls.forEach(u => URL.revokeObjectURL(u)); });
     },
   });
+  closed = true;
   if (!r) return;
   const chosen = [];
   $$('.imp-row', r.form).forEach(el => {
     if (!el.querySelector('.imp-check').checked) return;
-    const row = rows[+el.dataset.i];
-    row.title = el.querySelector('[data-f=title]').value.trim() || row.files[0].name;
-    row.designer = el.querySelector('[data-f=designer]').value.trim();
-    row.tags = splitTags(el.querySelector('[data-f=tags]').value);
-    chosen.push(row);
+    const row = rows[+el.dataset.i], v = k => el.querySelector(`[data-f=${k}]`).value.trim();
+    chosen.push(Object.assign(row, { title: v('title'), designer: v('designer'), tags: splitTags(v('tags')) }));
   });
 
-  /* 4. save them */
+  /* 6. save them */
   const prog2 = progressBox('Adding your patterns…');
-  let added = 0;
+  let added = 0, unnamed = 0;
   const failed = [];
   let full = false;
-  for (let n = 0; n < chosen.length; n++) {
+  for (let k = 0; k < chosen.length; k++) {
     if (prog2.stopped) break;
-    const row = chosen[n];
-    prog2.set(n, chosen.length, `Adding ${n + 1} of ${chosen.length}`, row.title);
+    const row = chosen[k], saved = [];
+    prog2.set(k, chosen.length, `Adding ${k + 1} of ${chosen.length}`, row.title || row.files[0]?.name || '');
+    const keep = async (...a) => { const id = await storeFile(...a); saved.push(id); return id; };
     try {
-      const isImg = row.files.every(f => !/\.pdf$/i.test(f.name));
-      const ids = [];
-      for (let j = 0; j < row.files.length; j++) ids.push(await storeFile(row.files[j], isImg ? 2400 : 0, { kind: 'pattern', hash: row.hashes[j] || undefined }));
-      const thumb = await makeThumb(row.files[0]);
-      await db.put('patterns', {
-        id: uid(), created: Date.now(), title: row.title, designer: row.designer, tags: row.tags, status: 'want', difficulty: '',
-        notes: [], photos: [], counter: { row: 0 }, view: {}, thumb,
-        source: { type: isImg ? 'image' : 'pdf', fileIds: ids }, importedFrom: row.files.map(f => f.name),
-      });
+      const ready = !!row.look && !row.look.unread, look = await lookInside(row), pg = row.page;
+      if (look.bad) throw new Error(look.bad);
+      await readInside(row);
+      if (!ready) { row.title ||= look.title; row.designer ||= look.designer; if (!row.tags.length) row.tags = look.tags; } // not reached before Add was pressed
+      if (!row.title) { unnamed++; row.title = `No name yet ${unnamed}`; }
+      const p = { id: uid(), created: Date.now(), title: row.title, designer: row.designer, tags: row.tags, status: 'want', difficulty: '',
+        notes: [], photos: [], counter: { row: 0 }, view: {}, thumb: null, importedFrom: row.from ? [row.from] : row.files.map(f => f.name) };
+      if (row.type === 'pdf' || row.type === 'image') {
+        const ids = [];
+        for (let j = 0; j < row.files.length; j++) {
+          const f = row.files[j], jpg = row.type === 'image' && /^image\/(hei|avif|bmp)|^$/.test(f.type) ? await toJpg(f) || f : f;
+          ids.push(await keep(jpg, row.type === 'image' ? 2400 : 0, { kind: 'pattern', hash: row.hashes[j] || undefined }));
+        }
+        p.source = { type: row.type, fileIds: ids };
+        for (const f of row.extra || []) p.photos.push(await keep(f, 1600));
+        const from = [row.shot?.app && `Saved from ${row.shot.app}${row.day ? ' on ' + row.day : ''}.`, look.account && `Posted by @${look.account}.`].filter(Boolean).join(' ');
+        if (from) p.notes.push({ id: uid(), date: Date.now(), text: from, row: null });
+      } else {
+        for (const f of pg?.pictures || look.pictures || []) p.photos.push(await keep(f, 1600));
+        const url = webAddress(pg?.url || row.url), text = pg ? pg.text : row.type === 'word' ? look.text : row.text;
+        if (pg?.caption) p.notes.push({ id: uid(), date: Date.now(), text: pg.caption, row: null });
+        if (text && (!url || text.length > 600)) p.source = { type: 'text', text: text + (url ? `\n\nFrom: ${url}` : '') };
+        else if (url) p.source = { type: 'link', url };
+        else if (p.photos.length) { p.source = { type: 'image', fileIds: p.photos }; p.photos = []; }
+        else p.source = { type: 'none' };
+      }
+      if (look.thumb) p.thumb = await keep(new File([look.thumb], 'cover.jpg', { type: 'image/jpeg' }), 0, { kind: 'thumb' });
+      await db.put('patterns', p);
       added++;
     } catch (e) {
       console.error(e);
-      failed.push(row.title);
+      for (const id of saved) await deleteFile(id).catch(() => {});
+      failed.push(row.title || row.files[0]?.name || 'one with no name');
       if (e?.name === 'QuotaExceededError') { full = true; break; }
     }
   }
@@ -1752,11 +2220,48 @@ async function importPatterns(fileList) {
   prog2.close();
   await load();
   await openModal('All done', `<p>${plural(added, 'pattern')} added.</p>
+    ${unnamed ? `<p>${unnamed === 1 ? 'One has' : unnamed + ' have'} no name yet. Look for “No name yet” in your patterns.</p>` : ''}
     ${failed.length ? `<p class="danger-text">Couldn’t add: ${failed.map(esc).join(', ')}</p>` : ''}
     ${full ? '<p class="danger-text">This device ran out of storage space.</p>' : ''}
     ${stopped || full ? '<p>Choose the same folder again to add the rest. Ones you already have are left out.</p>' : ''}`, { ok: 'See your patterns', cancel: 'Close' });
   location.hash = '#/patterns';
   rerender();
+}
+const leftHtml = l => l.length ? `<details class="left"><summary>${plural(l.length, 'file')} left out. See why</summary><ul>${l.slice(0, 100).map(x => `<li>${esc(x)}</li>`).join('')}${l.length > 100 ? `<li>and ${l.length - 100} more</li>` : ''}</ul></details>` : '';
+
+// opens a file for the import list: a cover picture, and a name and designer if its file name doesn't give them
+function lookInside(row) {
+  return row.looking ||= (async () => {
+    const out = { thumb: null, title: '', designer: '', tags: [], bad: '' };
+    try {
+      if (row.type === 'pdf') Object.assign(out, await lookPdf(row.files[0]));
+      else if (row.type === 'image') {
+        out.thumb = await smallPicture(row.files[0]);
+        out.unread = !!out.thumb;
+        if (!out.thumb) out.bad = whyNot('badimage', row.files[0].name);
+      } else if (row.type === 'word') {
+        const w = await readWord(row.files[0]).catch(() => null);
+        if (!w) out.bad = whyNot('badword', row.files[0].name);
+        else if (!w.text && !w.pictures.length) out.bad = whyNot('noword', row.files[0].name);
+        else { out.text = w.text; out.title = titleFrom(w.text); out.pictures = []; for (const f of w.pictures) { const ok = await goodPicture(f, f.type === 'image/bmp' ? 'photo' : 'image'); if (ok) out.pictures.push(ok); } if (out.pictures[0]) out.thumb = await smallPicture(out.pictures[0]); }
+      } else if (row.type === 'text') out.title = titleFrom(row.text);
+      else if (row.page?.pictures[0]) out.thumb = await smallPicture(row.page.pictures[0]);
+      if (row.poor) out.tags = tagsIn(out.title);
+    } catch (e) { console.warn('Couldn’t look inside', row, e); }
+    return (row.look = out);
+  })();
+}
+// reads the designer from a screenshot of a post, and a name if there isn't one
+function readInside(row) {
+  return row.reading ||= (async () => {
+    if (!row.look.unread) return;
+    const w = await whoMade(row.files[0]);
+    if (w) {
+      row.look.designer = w.designer; row.look.account = w.account;
+      if (row.poor && w.caption) { const t = tidy(titleFrom(w.caption)); row.look.title = t.title; row.look.tags = tagsIn(t.title); }
+    }
+    row.look.unread = false;
+  })();
 }
 
 /* =========================================================
