@@ -2,3 +2,5 @@ _seed.js
 _test*
 *.bak
 backup*.json
+_*.js
+*.pdf

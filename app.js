@@ -1203,14 +1203,14 @@ async function sellItem(i, editing = false) {
   const price = editing ? i.soldPrice : (i.askingPrice ?? '');
   const cut = editing ? (i.cutAmount ?? 0) : sellerCut(s, +price);
   const r = await openModal(editing ? `Change the sale of ${i.name}` : `${i.name} has sold`, `
-    <label>Sold for (${CUR})<input name="price" type="number" step="0.01" min="0" inputmode="decimal" required value="${price ?? ''}"></label>
+    <label>Sold for (${CUR})<input name="price" type="number" step="0.01" min="0" inputmode="decimal" required value="${price === '' || price == null ? '' : (+price).toFixed(2)}"></label>
     <label>Date sold<input type="date" name="date" value="${esc(editing ? i.soldDate : today())}"></label>
-    ${s ? `<label>How much does ${esc(s.name)} keep? (${CUR})<input name="cut" type="number" step="0.01" min="0" inputmode="decimal" value="${cut || 0}"></label>
+    ${s ? `<label>How much does ${esc(s.name)} keep? (${CUR})<input name="cut" type="number" step="0.01" min="0" inputmode="decimal" value="${(+cut || 0).toFixed(2)}"></label>
       <p class="hint">${cutRuleText(s)} You can change it for this sale.</p>` : ''}
     <label class="check"><input type="checkbox" name="paid" ${i.paid || (!s && !editing) ? 'checked' : ''}> I’ve been paid for it</label>`, {
     ok: editing ? 'Save' : 'Mark as sold',
     check: fd => s && num(fd.get('cut')) > num(fd.get('price')) ? `${s.name} can’t keep more than the plushie sold for.` : '',
-    onOpen: f => { if (s && !editing) f.price.addEventListener('input', () => { f.cut.value = sellerCut(s, +f.price.value) || 0; }); },
+    onOpen: f => { if (s && !editing) f.price.addEventListener('input', () => { f.cut.value = (sellerCut(s, +f.price.value) || 0).toFixed(2); }); },
   });
   if (!r) return false;
   i = structuredClone(i);
