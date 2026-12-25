@@ -15,6 +15,7 @@
 </head>
 <body>
 <svg class="defs" aria-hidden="true"><defs>
+  <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20.5C5 15.500 2.500 12 2.500 8.500a4.800 4.800 0 0 1 9.500-1.500 4.800 4.800 0 0 1 9.500 1.500c0 3.500-2.500 7-9.500 12z"/></symbol>
   <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11 12 4l9 7M6 9v11h12V9M10 20v-6h4v6"/></symbol>
   <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6c-2-2-5-2-9-2v14c4 0 7 0 9 2 2-2 5-2 9-2V4c-4 0-7 0-9 2zM12 6v14"/></symbol>
   <symbol id="i-bear" viewBox="0 0 24 24"><path d="M5.5 9.500a3 3 0 1 1 3.5-4M18.5 9.500a3 3 0 1 0-3.5-4"/><circle cx="12" cy="13" r="8"/><path d="M9 11.500v.1M15 11.500v.1M10 16c1.3 1 2.7 1 4 0"/></symbol>
@@ -26,6 +27,7 @@
   <h1 id="topTitle">Crochet Tracker</h1>
   <small id="version" title="App version"></small>
   <a href="#/settings" id="topSettings">Settings</a>
+  <button type="button" id="topFav" class="heart" aria-label="Favourite" hidden><svg class="ic" aria-hidden="true"><use href="#i-heart"/></svg></button>
   <button type="button" id="topMore" hidden>More</button>
 </header>
 <div class="shell" aria-hidden="true"></div>

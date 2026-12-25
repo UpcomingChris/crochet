@@ -36,7 +36,7 @@ const patternFiles = p => [...pdfList(p.source), ...(p.source?.type === 'image' 
 
 const PAT_STATUS = { want: 'Want to make', progress: 'In progress', finished: 'Finished', frogged: 'Frogged' };
 const DIFF = { '': 'Not sure', easy: 'Easy', medium: 'Medium', hard: 'Hard' };
-const VERSION = '1.6'; // shown in the top panel. Raise it with every update, together with CACHE in sw.js
+const VERSION = '1.7'; // shown in the top panel. Raise it with every update, together with CACHE in sw.js
 $('#version').textContent = 'v' + VERSION;
 const PDFJS_URL = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/';
 
@@ -597,7 +597,9 @@ const routes = {};
 
 /* top bar: page title, with Settings on the main pages, or Back and More on the others */
 let topMoreFn = null, topParent = '#/home';
-function setTop({ title, back, more }) {
+function setTop({ title, back, more, fav }) {
+  $('#topFav').hidden = !fav;
+  if (fav) { $('#topFav').setAttribute('aria-pressed', !!fav.fav); $('#topFav').onclick = e => toggleFav(fav, e.currentTarget); }
   document.title = title === 'Crochet Tracker' ? title : `${title} – Crochet Tracker`;
   $('#topTitle').textContent = title;
   topParent = back || '#/home';
@@ -721,6 +723,7 @@ routes.home = async function viewHome() {
     </section><section class="gap-phone">${backupStrip()}<h2>What would you like to do?</h2>
       <ul class="rows">
         <li><a class="row" href="#/patterns">${icon('book')}<span class="row-name">Find a pattern</span></a></li>
+        ${S.patterns.some(p => p.fav) ? `<li><button class="row" data-act="favs">${icon('heart')}<span class="row-name">Your favourites</span></button></li>` : ''}
         <li><button class="row" data-act="finished">${icon('bear')}<span class="row-name">I’ve finished a plushie</span></button></li>
         <li><button class="row" data-act="sold">${icon('pound')}<span class="row-name">A plushie has sold</span></button></li>
       </ul></section>
@@ -732,6 +735,7 @@ routes.home = async function viewHome() {
     if (act === 'finished') return addItem();
     if (act === 'sold') return pickSold();
     if (act === 'allgoing') { Object.assign(patF, { q: '', tag: '', status: 'progress' }); location.hash = '#/patterns'; }
+    if (act === 'favs') { Object.assign(patF, { q: '', tag: '', status: 'fav' }); location.hash = '#/patterns'; }
     if (act === 'odconnect') return od.connect();
     if (act === 'odrun') return od.run();
     if (act === 'backup') { await downloadBackup(); return rerender(); }
@@ -770,7 +774,16 @@ const patF = { q: '', status: 'all', tag: '', sort: 'name' };
 
 function patCard(p) {
   const line = p.status === 'progress' ? `<b>In progress</b>${p.counter?.row ? `, row ${p.counter.row}` : ''}` : p.status === 'want' ? esc(p.designer) : `<b>${PAT_STATUS[p.status] || ''}</b>`;
-  return `<a class="card" href="#/pattern/${p.id}"><div class="cover">${cover(patThumbId(p), 'book')}</div><h3>${esc(p.title)}</h3>${line ? `<p>${line}</p>` : ''}</a>`;
+  return `<div class="fav-card"><a class="card" href="#/pattern/${p.id}"><div class="cover">${cover(patThumbId(p), 'book')}</div><h3>${esc(p.title)}</h3>${line ? `<p>${line}</p>` : ''}</a>
+    <button class="heart" data-fav="${p.id}" aria-pressed="${!!p.fav}" aria-label="Favourite: ${esc(p.title)}">${icon('heart')}</button></div>`;
+}
+// the heart on a pattern: on the shelf and in the top panel of its own page
+async function toggleFav(p, b) {
+  const paint = () => b.setAttribute('aria-pressed', !!p.fav);
+  p.fav = !p.fav;
+  paint();
+  try { await save('patterns', p); } catch (e) { p.fav = !p.fav; paint(); throw e; }
+  toast(p.fav ? 'Added to your favourites' : 'Taken out of your favourites');
 }
 const segHtml = (list, on) => `<div class="seg" role="group" aria-label="Show">${list.map(([k, v, n]) => `<button data-status="${k}" class="${on === k ? 'on' : ''}" aria-pressed="${on === k}">${v}${n === undefined ? '' : ` <span class="n">(${n})</span>`}</button>`).join('')}</div>`;
 const showingLine = (n, all) => n === all ? '' : `<span>Showing ${n} of ${all}.</span><button class="link" data-act="clear">Show all</button>`;
@@ -788,20 +801,20 @@ routes.patterns = async function viewPatterns() {
     ${S.patterns.length ? `<div class="filters"><input type="search" id="q" placeholder="Search your patterns" aria-label="Search your patterns" value="${esc(patF.q)}">
       ${tags.length ? `<select data-f="tag" aria-label="Kind of pattern"><option value="">Every kind</option>${tags.map(t => `<option value="${esc(t)}" ${patF.tag === t ? 'selected' : ''}>${esc(t[0].toUpperCase() + t.slice(1))} (${count[t]})</option>`).join('')}</select>` : ''}
       <select data-f="sort" aria-label="Order">${opts({ name: 'A to Z', recent: 'Last used first', added: 'Newest first' }, patF.sort)}</select></div>
-    ${segHtml([['all', 'All', S.patterns.length], ['want', 'To make', nOf('want')], ['progress', 'In progress', nOf('progress')], ['finished', 'Finished', nOf('finished')], ...(nOf('frogged') ? [['frogged', 'Frogged', nOf('frogged')]] : [])], patF.status)}` : ''}
+    ${segHtml([['all', 'All', S.patterns.length], ['fav', 'Favourites', S.patterns.filter(p => p.fav).length], ['want', 'To make', nOf('want')], ['progress', 'In progress', nOf('progress')], ['finished', 'Finished', nOf('finished')], ...(nOf('frogged') ? [['frogged', 'Frogged', nOf('frogged')]] : [])], patF.status)}` : ''}
     <div class="showing" id="showing" aria-live="polite"></div><div class="grid" id="patList"></div>`;
   const list = $('#patList');
   const draw = () => {
     const words = patF.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const ps = S.patterns.filter(p => {
-      if ((patF.status !== 'all' && p.status !== patF.status) || (patF.tag && !(p.tags || []).includes(patF.tag))) return false;
+      if ((patF.status === 'fav' ? !p.fav : patF.status !== 'all' && p.status !== patF.status) || (patF.tag && !(p.tags || []).includes(patF.tag))) return false;
       const text = [p.title, p.designer, ...(p.tags || []), ...(p.notes || []).map(n => n.text)].join(' ').toLowerCase();
       return words.every(w => text.includes(w));
     });
     if (patF.sort === 'recent') ps.sort(byRecent);
     if (patF.sort === 'added') ps.sort((a, b) => (b.created || 0) - (a.created || 0));
     $('#showing').innerHTML = showingLine(ps.length, S.patterns.length);
-    list.innerHTML = ps.length ? ps.map(patCard).join('') : empty(S.patterns.length ? 'No patterns match that.' : 'You haven’t added any patterns yet.');
+    list.innerHTML = ps.length ? ps.map(patCard).join('') : empty(patF.status === 'fav' && !S.patterns.some(p => p.fav) ? 'No favourites yet. Press the heart on a pattern to keep it here.' : S.patterns.length ? 'No patterns match that.' : 'You haven’t added any patterns yet.');
     hydrate(list);
   };
   draw();
@@ -810,6 +823,7 @@ routes.patterns = async function viewPatterns() {
   view.onclick = e => {
     const b = e.target.closest('button');
     if (!b) return;
+    if (b.dataset.fav) return toggleFav(byId('patterns', b.dataset.fav), b).then(() => { const n = $('[data-status=fav] .n'); if (n) n.textContent = `(${S.patterns.filter(p => p.fav).length})`; });
     if (b.dataset.act === 'add') return addPattern();
     if (b.dataset.act === 'import') return chooseImport();
     if (b.dataset.act === 'clear') { Object.assign(patF, { q: '', status: 'all', tag: '' }); return rerender(); }
@@ -836,7 +850,8 @@ function patternForm(p = {}) {
     <label>Difficulty<select name="difficulty">${opts(DIFF, p.difficulty || '')}</select></label>
   </div>
   <label>Kind of pattern<input name="tags" value="${esc((p.tags || []).join(' '))}" placeholder="e.g. bunny easter gift"></label>
-  <p class="hint">A few words that help you find it later.</p>`;
+  <p class="hint">A few words that help you find it later.</p>
+  <label class="check"><input type="checkbox" name="fav" ${p.fav ? 'checked' : ''}> <span>One of your favourites</span></label>`;
 }
 function wireSourceToggle(f) {
   const upd = () => {
@@ -897,6 +912,7 @@ async function applyPatternForm(p, fd, added) {
   p.title = fd.get('title').trim();
   p.designer = fd.get('designer').trim();
   p.status = fd.get('status');
+  p.fav = fd.has('fav');
   p.difficulty = fd.get('difficulty');
   p.tags = splitTags(fd.get('tags'));
   const type = fd.get('stype') || 'none';
@@ -1281,7 +1297,7 @@ routes.pattern = async function viewPattern(id) {
     if (pick === 'hlsize') ctl?.size();
     if (pick === 'hltoggle') ctl?.toggle();
   };
-  setTop({ title: p.title, back: '#/patterns', more });
+  setTop({ title: p.title, back: '#/patterns', more, fav: p });
 
   view.onclick = async e => {
     const b = e.target.closest('button');
@@ -2095,6 +2111,7 @@ async function importPatterns(fileList) {
       <div class="imp-row${row.dup ? ' dup' : ''}" data-i="${i}" ${row.dup ? 'hidden' : ''}>
         <input type="checkbox" class="imp-check" ${row.checked ? 'checked' : ''} aria-label="Import this">
         <button type="button" class="imp-pic" data-big aria-label="See it bigger" disabled><span>Looking…</span></button>
+        ${row.dup ? '' : `<button type="button" class="heart" data-heart aria-pressed="false">${icon('heart')}<span>Favourite</span></button>`}
         <div class="imp-fields">
           <input data-f="title" value="${esc(row.title)}" placeholder="${row.title ? 'Name' : 'Looking for a name…'}" aria-label="Name">
           <div class="row2"><input data-f="designer" value="${esc(row.designer)}" placeholder="Designer" aria-label="Designer">
@@ -2115,6 +2132,8 @@ async function importPatterns(fileList) {
       f.addEventListener('click', e => {
         const row = rows[e.target.closest('[data-big]')?.closest('.imp-row').dataset.i];
         if (row?.pic) lightbox('', { src: row.pic });
+        const h = e.target.closest('[data-heart]');
+        if (h) { const it = rows[h.closest('.imp-row').dataset.i]; it.fav = !it.fav; h.setAttribute('aria-pressed', it.fav); }
       });
       upd();
       // look inside them one at a time, the ones on screen first
@@ -2187,7 +2206,7 @@ async function importPatterns(fileList) {
       await readInside(row);
       if (!ready) { row.title ||= look.title; row.designer ||= look.designer; if (!row.tags.length) row.tags = look.tags; } // not reached before Add was pressed
       if (!row.title) { unnamed++; row.title = `No name yet ${unnamed}`; }
-      const p = { id: uid(), created: Date.now(), title: row.title, designer: row.designer, tags: row.tags, status: 'want', difficulty: '',
+      const p = { id: uid(), created: Date.now(), title: row.title, designer: row.designer, tags: row.tags, status: 'want', fav: !!row.fav, difficulty: '',
         notes: [], photos: [], counter: { row: 0 }, view: {}, thumb: null, importedFrom: row.from ? [row.from] : row.files.map(f => f.name) };
       if (row.type === 'pdf' || row.type === 'image') {
         const ids = [];
