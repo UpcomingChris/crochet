@@ -36,6 +36,8 @@ const patternFiles = p => [...pdfList(p.source), ...(p.source?.type === 'image' 
 
 const PAT_STATUS = { want: 'Want to make', progress: 'In progress', finished: 'Finished', frogged: 'Frogged' };
 const DIFF = { '': 'Not sure', easy: 'Easy', medium: 'Medium', hard: 'Hard' };
+const VERSION = '1.6'; // shown in the top panel. Raise it with every update, together with CACHE in sw.js
+$('#version').textContent = 'v' + VERSION;
 const PDFJS_URL = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/';
 
 function hideToast() {

@@ -360,3 +360,5 @@ button.photo.add { font: inherit; font-weight: 700; }
 @media (max-width: 480px) { .imp-row { flex-wrap: wrap; } .imp-fields { flex: 1 0 100%; } }
 [data-page=patterns] .cover img, .carry .cover img { object-fit: contain; object-position: center; }
 [data-for] .hint { margin-bottom: 1rem; }
+#version { font-size: .75rem; white-space: nowrap; }
+#topBack:not([hidden]) ~ #version { display: none; } /* leave the room for the pattern’s name */
