@@ -1545,7 +1545,7 @@ routes.money = async function viewMoney() {
     </section></div>`;
 
   view.onchange = e => { if (e.target.dataset.f) { monF[e.target.dataset.f] = e.target.value; rerender(); } };
-  view.onclick = e => {
+  view.onclick = async e => {
     const b = e.target.closest('button');
     if (b?.dataset.paid) return markPaid(owed[+b.dataset.paid]);
     if (b?.dataset.act !== 'csv') return;
@@ -1556,8 +1556,8 @@ routes.money = async function viewMoney() {
       rows.push([i.soldDate, i.name, i.sellerId ? sellerName(i.sellerId) : 'Me', i.colours, c.sold.toFixed(2), c.cut.toFixed(2), c.mat.toFixed(2), c.made.toFixed(2),
         i.minutes ? (i.minutes / 60).toFixed(2) : '', c.perHour !== null ? c.perHour.toFixed(2) : '', i.paid ? 'Yes' : 'No'].map(q).join(','));
     }
-    downloadBlob(new Blob(['\ufeff' + rows.join('\r\n')], { type: 'text/csv' }), `plushie-sales-${monF.month || 'all'}.csv`);
-    toast('Saved to your Downloads folder');
+    const done = await saveFile(new Blob(['\ufeff' + rows.join('\r\n')], { type: 'text/csv' }), `plushie-sales-${monF.month || 'all'}.csv`);
+    if (done) toast(done);
   };
 };
 
@@ -1762,6 +1762,23 @@ function downloadBlob(blob, name) {
   a.click();
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
 }
+// iPhones and iPads: home screen apps can't be relied on to download, so offer the phone's own Share sheet instead
+const isApple = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+async function saveFile(blob, name) {
+  const file = new File([blob], name, { type: blob.type });
+  if (!isApple || !navigator.canShare?.({ files: [file] })) { downloadBlob(blob, name); return 'Saved to your Downloads folder'; }
+  hideToast();
+  const r = await openModal('Your copy is ready', '<p>Press <b>Save it</b>, then choose <b>Save to Files</b>. You can email it to yourself instead if you like.</p>', {
+    ok: 'Save it',
+    save: async () => {
+      try { await navigator.share({ files: [file] }); } catch (e) {
+        if (e?.name === 'AbortError') return false; // the Share sheet was closed: leave the box open to try again
+        downloadBlob(blob, name);
+      }
+    },
+  });
+  return r ? 'Your copy is saved' : '';
+}
 const blobToDataUrl = b => new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(b); });
 
 // Checks a backup from start to finish before anything on this device is touched.
@@ -1797,9 +1814,10 @@ async function downloadBackup() {
   const now = Date.now();
   const data = { app: 'crochet-tracker', version: 2, exported: now, settings: S.settings,
     patterns: await db.all('patterns'), items: await db.all('items'), sellers: await db.all('sellers'), files };
-  downloadBlob(new Blob([JSON.stringify(data)], { type: 'application/json' }), `crochet-backup-${today()}.json`);
+  const done = await saveFile(new Blob([JSON.stringify(data)], { type: 'application/json' }), `crochet-backup-${today()}.json`);
+  if (!done) return;
   await saveSettings({ lastBackup: now, backupLater: 0 });
-  toast('Copy saved to your Downloads folder', 6000);
+  toast(done, 6000);
 }
 
 routes.settings = async function viewSettings() {
