@@ -36,7 +36,7 @@ const patternFiles = p => [...pdfList(p.source), ...(p.source?.type === 'image' 
 
 const PAT_STATUS = { want: 'Want to make', progress: 'In progress', finished: 'Finished', frogged: 'Frogged' };
 const DIFF = { '': 'Not sure', easy: 'Easy', medium: 'Medium', hard: 'Hard' };
-const VERSION = '1.8'; // shown in the top panel. Raise it with every update, together with CACHE in sw.js
+const VERSION = '1.9'; // shown in the top panel. Raise it with every update, together with CACHE in sw.js
 $('#version').textContent = 'v' + VERSION;
 const PDFJS_URL = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/';
 
@@ -1522,13 +1522,22 @@ async function addItem(preset = {}, title = 'Add a finished plushie') {
 }
 
 /* ---------- plushie actions (used on several pages) ---------- */
-async function giveItems(items, presetSellerId) {
-  const single = items.length === 1 ? items[0] : null;
-  const choices = activeSellers().filter(s => !single || s.id !== single.sellerId);
-  const r = await openModal(single ? `Give “${single.name}” to…` : `Give ${items.length} plushies to…`, `
-    <label>Seller<select name="sellerId">${choices.map(s => `<option value="${s.id}" ${s.id === presetSellerId ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+// plushies that are the same thing at the same price, so it doesn't matter which of them is handed over
+const sameKind = i => JSON.stringify([i.name, i.patternId || '', i.colours || '', i.askingPrice ?? ''].map(x => String(x).trim().toLowerCase()));
+function groupItems(items) {
+  const m = new Map();
+  for (const i of items) { const k = sameKind(i); if (m.has(k)) m.get(k).push(i); else m.set(k, [i]); }
+  return [...m.values()];
+}
+async function giveItem(it) {
+  // this one first, then any others like it in the same place
+  const like = [it, ...S.items.filter(x => x.id !== it.id && x.status === it.status && x.sellerId === it.sellerId && sameKind(x) === sameKind(it))];
+  const choices = activeSellers().filter(s => s.id !== it.sellerId);
+  const r = await openModal(`Give “${it.name}” to…`, `
+    <label>Seller<select name="sellerId">${choices.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}
       <option value="__new" ${choices.length ? '' : 'selected'}>Someone new</option></select></label>
     <label data-new>Their name<input name="newName"></label>
+    ${like.length > 1 ? `<label>How many? <small class="hint">${it.status === 'seller' ? `${esc(sellerName(it.sellerId))} has` : 'You have'} ${like.length} of these</small><input name="qty" type="number" min="1" max="${like.length}" step="1" required inputmode="numeric" value="1" class="short"></label>` : ''}
     <label>Date<input type="date" name="date" value="${today()}"></label>`, {
     ok: 'Give',
     onOpen: f => { const upd = () => { const isNew = f.sellerId.value === '__new'; f.querySelector('[data-new]').hidden = !isNew; f.newName.required = isNew; }; f.sellerId.onchange = upd; upd(); },
@@ -1540,15 +1549,15 @@ async function giveItems(items, presetSellerId) {
     await save('sellers', s);
     sid = s.id;
   }
-  const date = r.fd.get('date') || today();
-  await save('items', ...items.map(x => {
+  const date = r.fd.get('date') || today(), n = parseInt(r.fd.get('qty'), 10) || 1;
+  await save('items', ...like.slice(0, n).map(x => {
     const i = structuredClone(x);
     const from = i.status === 'seller' ? sellerName(i.sellerId) : null;
     i.status = 'seller'; i.sellerId = sid; i.givenDate = date;
     addHist(i, date, from ? `Moved from ${from} to ${sellerName(sid)}` : `Given to ${sellerName(sid)}`);
     return i;
   }));
-  toast(`Given to ${sellerName(sid)}`);
+  toast(`${n > 1 ? n + ' given' : 'Given'} to ${sellerName(sid)}`);
   return true;
 }
 async function sellItem(i, editing = false) {
@@ -1679,7 +1688,7 @@ routes.item = async function viewItem(id) {
     ]);
     if (pick === 'edit') return edit();
     if (pick === 'another') return addItem({ name: i.name, patternId: i.patternId, colours: i.colours, yarns: i.yarns, hook: i.hook, minutes: i.minutes, materialsCost: i.materialsCost, askingPrice: i.askingPrice, notes: i.notes }, 'Another ' + i.name);
-    if (pick === 'give') { if (await giveItems([i])) rerender(); return; }
+    if (pick === 'give') { if (await giveItem(i)) rerender(); return; }
     if (pick === 'editsale') { if (await sellItem(i, true)) rerender(); return; }
     if (pick === 'unpaid') { await setPaid(i, false); return rerender(); }
     if (pick === 'unsell') {
@@ -1706,7 +1715,7 @@ routes.item = async function viewItem(id) {
     if (!b) return;
     const act = b.dataset.act;
     if (act === 'edit') return edit();
-    if (act === 'give') { if (await giveItems([i])) rerender(); return; }
+    if (act === 'give') { if (await giveItem(i)) rerender(); return; }
     if (act === 'sell') { if (await sellItem(i)) rerender(); return; }
     if (act === 'paid') { await setPaid(i, true); return rerender(); }
     if (act === 'takeback') {
@@ -1850,11 +1859,24 @@ routes.seller = async function viewSeller(id) {
       if (await openModal('No plushies at home', '<p>All your plushies are sold or with someone already.</p>', { ok: 'Add a plushie' })) addItem();
       return;
     }
+    const groups = groupItems(atHome);
     const r = await openModal(`Give plushies to ${s.name}`, `<p>Tick the ones you’re handing over.</p><div class="pick-list">
-      ${atHome.map(i => `<label class="check"><input type="checkbox" name="ids" value="${i.id}"><span class="row-main">${esc(i.name)}${i.colours ? `<small class="hint"> ${esc(i.colours)}</small>` : ''}</span><b class="num">${i.askingPrice == null ? '' : money(i.askingPrice)}</b></label>`).join('')}</div>
-      <label>Date<input type="date" name="date" value="${today()}"></label>`, { ok: 'Give', check: fd => fd.getAll('ids').length ? '' : 'Tick at least one plushie.' });
+      ${groups.map((g, k) => { const i = g[0]; return `<label class="check"><input type="checkbox" name="kinds" value="${k}"><span class="row-main">${esc(i.name)}${g.length > 1 ? ` × ${g.length}` : ''}${i.colours ? `<small class="hint"> ${esc(i.colours)}</small>` : ''}</span><b class="num">${i.askingPrice == null ? '' : money(i.askingPrice)}</b></label>
+        ${g.length > 1 ? `<label class="how-many" data-n="${k}" hidden>How many of the ${g.length}?<input name="n${k}" type="number" min="1" max="${g.length}" step="1" required inputmode="numeric" value="1" class="short" disabled></label>` : ''}`; }).join('')}</div>
+      <label>Date<input type="date" name="date" value="${today()}"></label>`, {
+      ok: 'Give', check: fd => fd.getAll('kinds').length ? '' : 'Tick at least one plushie.',
+      onOpen: f => {
+        f.addEventListener('input', () => {
+          for (const box of $$('[name=kinds]', f)) {
+            const row = f.querySelector(`[data-n="${box.value}"]`);
+            if (row) { row.hidden = !box.checked; row.querySelector('input').disabled = !box.checked; }
+          }
+        });
+      },
+    });
     if (!r) return;
-    const date = r.fd.get('date') || today(), before = r.fd.getAll('ids').map(x => byId('items', x));
+    const date = r.fd.get('date') || today();
+    const before = r.fd.getAll('kinds').flatMap(k => groups[k].slice(-(parseInt(r.fd.get('n' + k), 10) || 1))); // the ones made first go first
     return withUndo(`${plural(before.length, 'plushie')} given to ${s.name}`, () => save('items', ...before.map(x => {
       const i = structuredClone(x);
       i.status = 'seller'; i.sellerId = s.id; i.givenDate = date;
