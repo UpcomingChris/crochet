@@ -372,3 +372,4 @@ button.photo.add { font: inherit; font-weight: 700; }
 .top #topFav { margin-right: -.9rem; padding: .6rem .5rem; }
 .imp-row > .heart { display: flex; align-items: center; gap: .4rem; flex: none; min-height: 44px; padding: .3rem .4rem; border: 0; background: none; color: var(--deep); font: inherit; }
 @media (min-width: 700px) { .imp-row > .heart { order: 3; } }
+input.short { max-width: 7rem; }

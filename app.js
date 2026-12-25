@@ -36,7 +36,7 @@ const patternFiles = p => [...pdfList(p.source), ...(p.source?.type === 'image' 
 
 const PAT_STATUS = { want: 'Want to make', progress: 'In progress', finished: 'Finished', frogged: 'Frogged' };
 const DIFF = { '': 'Not sure', easy: 'Easy', medium: 'Medium', hard: 'Hard' };
-const VERSION = '1.7'; // shown in the top panel. Raise it with every update, together with CACHE in sw.js
+const VERSION = '1.8'; // shown in the top panel. Raise it with every update, together with CACHE in sw.js
 $('#version').textContent = 'v' + VERSION;
 const PDFJS_URL = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/';
 
@@ -1432,6 +1432,8 @@ function itemForm(i = {}) {
   const yarns = i.yarns?.length ? i.yarns : [{}];
   return `
   <label>Name<input name="name" required value="${esc(i.name)}" placeholder="e.g. Pink bunny"></label>
+  ${i.id ? '' : `<label>How many did you make?<input name="qty" type="number" min="1" max="50" step="1" required inputmode="numeric" value="1" class="short"></label>
+  <p class="hint" data-many hidden></p>`}
   <label>Which pattern did you use?<select name="patternId"><option value="">None of these</option>
     ${S.patterns.map(p => `<option value="${p.id}" ${i.patternId === p.id ? 'selected' : ''}>${esc(p.title)}</option>`).join('')}</select></label>
   ${i.id ? '' : `<p class="as-label">Photos</p>${dropHtml(true)}`}
@@ -1442,14 +1444,14 @@ function itemForm(i = {}) {
     <label>Hook size<input name="hook" value="${esc(i.hook)}" placeholder="e.g. 3.5mm"></label>
     <label>Date finished<input type="date" name="finished" value="${esc(i.finished || today())}"></label>
   </div>
-  <label>Time taken to make
+  <label>Time taken to make<span data-each hidden> each one</span>
     <div class="time-row">
       <input name="hrs" type="number" min="0" step="1" inputmode="numeric" value="${i.minutes ? Math.floor(i.minutes / 60) : ''}" aria-label="Hours"><span>hours</span>
       <input name="mins" type="number" min="0" max="59" step="1" inputmode="numeric" value="${i.minutes ? i.minutes % 60 : ''}" aria-label="Minutes"><span>minutes</span>
     </div></label>
   <div class="row2">
-    <label>Yarn and materials cost (${CUR})<input name="materialsCost" type="number" step="0.01" min="0" inputmode="decimal" value="${i.materialsCost ?? ''}"></label>
-    <label>Price to ask for (${CUR})<input name="askingPrice" type="number" step="0.01" min="0" inputmode="decimal" value="${i.askingPrice ?? ''}"></label>
+    <label>Yarn and materials cost<span data-each hidden> for each</span> (${CUR})<input name="materialsCost" type="number" step="0.01" min="0" inputmode="decimal" value="${i.materialsCost ?? ''}"></label>
+    <label>Price to ask for<span data-each hidden> each</span> (${CUR})<input name="askingPrice" type="number" step="0.01" min="0" inputmode="decimal" value="${i.askingPrice ?? ''}"></label>
   </div>
   <p class="hint" style="margin:-.4rem 0 1rem">Only the name is needed. You can fill in the rest later.</p>
   <label>Notes<textarea name="notes" rows="2">${esc(i.notes)}</textarea></label>`;
@@ -1460,6 +1462,17 @@ function wireYarns(f) {
     const d = e.target.closest('[data-del-yarn]');
     if (d) d.closest('.yarn-row').remove();
   });
+}
+// more than one the same: say what will happen, and that the time and money are for each one
+function wireQty(f) {
+  const upd = () => {
+    const n = parseInt(f.qty.value, 10) || 1, hint = f.querySelector('[data-many]');
+    $$('[data-each]', f).forEach(x => { x.hidden = n < 2; });
+    hint.hidden = n < 2;
+    hint.textContent = `They’ll be added as ${n} separate plushies, so you can give away or sell each one on its own.`;
+  };
+  f.qty.addEventListener('input', upd);
+  upd();
 }
 function readItemForm(i, fd) {
   i.name = fd.get('name').trim();
@@ -1477,19 +1490,35 @@ function readItemForm(i, fd) {
 }
 async function addItem(preset = {}, title = 'Add a finished plushie') {
   const id = uid();
+  let n = 1;
   const r = await openModal(title, itemForm(preset), {
-    onOpen: f => { wireYarns(f); wireDrop(f, { pics: true }); }, guard: true,
+    onOpen: f => { wireYarns(f); wireQty(f); wireDrop(f, { pics: true }); }, guard: true,
     save: async ({ fd }) => {
-      const i = { id, created: Date.now(), status: 'home', sellerId: null, photos: [], history: [] };
+      const i = { id, created: Date.now(), status: 'home', sellerId: null, photos: [], history: [] }, all = [i], stored = [];
+      n = Math.min(50, Math.max(1, parseInt(fd.get('qty'), 10) || 1));
       readItemForm(i, fd);
       addHist(i, i.finished || today(), 'Finished');
       try {
-        i.photos = await storePhotos(fd.getAll('photos').filter(f => f && f.size));
-        await save('items', i);
-      } catch (e) { for (const f of i.photos) await deleteFile(f).catch(() => {}); throw e; }
+        stored.push(...i.photos = await storePhotos(fd.getAll('photos').filter(f => f && f.size)));
+        const pics = n > 1 ? await Promise.all(i.photos.map(f => db.get('files', f))) : [];
+        for (let k = 1; k < n; k++) {
+          const c = { ...structuredClone(i), id: uid(), created: i.created + k, photos: [] };
+          for (const p of pics) { // its own copy of each photo, so deleting one plushie leaves the others' photos alone
+            const f = uid();
+            await db.put('files', { ...p, id: f });
+            stored.push(f); c.photos.push(f);
+          }
+          all.push(c);
+        }
+        await save('items', ...all);
+      } catch (e) { for (const f of stored) await deleteFile(f).catch(() => {}); throw e; }
     },
   });
-  if (r) location.hash = '#/item/' + id;
+  if (!r) return;
+  if (n === 1) { location.hash = '#/item/' + id; return; }
+  Object.assign(itemF, { status: 'all', seller: '', q: '' });
+  if (location.hash === '#/items') await rerender(); else location.hash = '#/items';
+  toast(`${n} plushies added`);
 }
 
 /* ---------- plushie actions (used on several pages) ---------- */
