@@ -1,5 +1,7 @@
 import { db, onOtherWindowSaved } from './db.js';
 import { tidy } from './tidy.js';
+import { merge3 } from './merge.js';
+import * as od from './sync.js';
 
 /* =========================================================
    Helpers
@@ -133,9 +135,9 @@ const urlCache = {};
 async function fileUrl(id) {
   if (!id) return '';
   if (urlCache[id]) return urlCache[id];
-  const f = await db.get('files', id);
+  const f = await od.getFile(id);
   if (!f) return '';
-  return (urlCache[id] = URL.createObjectURL(f.blob));
+  return (urlCache[id] ||= URL.createObjectURL(f.blob));
 }
 async function shrinkImage(file, max) {
   if (!file.type.startsWith('image/') || file.type === 'image/gif') return file;
@@ -396,6 +398,9 @@ function owedList() {
 const owedTitle = o => o.id ? `${esc(o.name)} owes you` : 'Still to be paid for ones you sold';
 
 function backupStrip() {
+  if (['signin', 'error'].includes(od.status.state)) return `<section class="safe"><h2>OneDrive needs a look</h2><p>${esc(od.status.text)}</p>
+    <div class="btn-row"><button class="btn primary" data-act="${od.status.state === 'signin' ? 'odconnect">Sign in' : 'odrun">Try again'}</button></div></section>`;
+  if (od.connected()) return '';
   const all = [...S.patterns, ...S.items, ...S.sellers], now = Date.now(), DAY = 864e5, last = S.settings.lastBackup || 0;
   if (!all.length || (S.settings.backupLater || 0) > now) return '';
   const due = last ? now - last > 14 * DAY && all.some(x => (x.updated || 0) > last) : all.some(x => now - (x.created || now) > 2 * DAY);
@@ -433,6 +438,8 @@ routes.home = async function viewHome() {
     if (act === 'finished') return addItem();
     if (act === 'sold') return pickSold();
     if (act === 'allgoing') { Object.assign(patF, { q: '', tag: '', status: 'progress' }); location.hash = '#/patterns'; }
+    if (act === 'odconnect') return od.connect();
+    if (act === 'odrun') return od.run();
     if (act === 'backup') { await downloadBackup(); return rerender(); }
     if (act === 'backuplater') { await saveSettings({ backupLater: Date.now() + 7 * 864e5 }); return rerender(); }
   };
@@ -728,9 +735,10 @@ async function mountViewer(p, isCurrent) {
       const ids = pdfList(s);
       for (let k = 0; k < ids.length; k++) {
         if (!isCurrent()) return;
-        const f = await db.get('files', ids[k]);
+        const f = await od.getFile(ids[k]);
+        if (!isCurrent()) return;
         if (ids.length > 1) loading.insertAdjacentHTML('beforebegin', `<div class="pdf-divider">Part ${k + 1}${f ? ' · ' + esc(f.name) : ''}</div>`);
-        if (!f) { say('This PDF isn’t on this device. Press <b>More</b>, then <b>Change details</b> to add it again.'); continue; }
+        if (!f) { say(od.connected() ? 'This PDF isn’t on this device yet. Check you’re on the internet, then open the pattern again. If you’ve only just added it, give the other device a few minutes to finish saving.' : 'This PDF isn’t on this device. Press <b>More</b>, then <b>Change details</b> to add it again.'); continue; }
         loading.textContent = `Opening ${f.name}…`;
         let doc;
         try { doc = await pdfjs.getDocument({ data: new Uint8Array(await f.blob.arrayBuffer()) }).promise; } catch (err) {
@@ -1820,6 +1828,50 @@ async function downloadBackup() {
   toast(done, 6000);
 }
 
+/* ---------- OneDrive ---------- */
+function oneDriveHtml() {
+  if (!od.connected()) return `<p>Keeps everything safe in your OneDrive, and the same on your phone and laptop. Sign in once on each one.</p>
+    <p class="hint">The app gets a folder of its own. It can’t see your other files.</p>
+    <div class="btn-row"><button class="btn primary" data-act="odconnect">Sign in to OneDrive</button></div>`;
+  const s = od.status, mins = Math.round((Date.now() - s.lastSaved) / 60000);
+  const line = s.state === 'ok' ? `Everything is saved. Last checked ${mins < 1 ? 'just now' : plural(mins, 'minute') + ' ago'}.` : s.text;
+  return `<p>${od.accountName() ? `Saving to OneDrive as <b>${esc(od.accountName())}</b>.` : 'Saving to your OneDrive.'}</p>
+    <p class="${['error', 'signin'].includes(s.state) ? 'danger-text' : 'hint'}">${esc(line)}</p>
+    <div class="btn-row">${s.state === 'signin' ? '<button class="btn primary" data-act="odconnect">Sign in again</button>' : '<button class="btn primary" data-act="odrun">Save now</button>'}<button class="btn" data-act="odstop">Stop using OneDrive</button></div>`;
+}
+let redrawWanted = false;
+const isTyping = () => !!document.activeElement?.closest('#view input:not([type=checkbox]):not([type=radio]), #view textarea, #view select');
+const redrawSoon = () => { if (isTyping() || $('dialog[open]') || pendingUndo) redrawWanted = true; else { redrawWanted = false; rerender(); } };
+document.addEventListener('focusout', () => setTimeout(() => { if (redrawWanted) redrawSoon(); }, 300));
+const syncHooks = {
+  busy: () => !!$('dialog[open]') || !!pendingUndo,
+  refs: patternOrItem => patternOrItem.source || patternOrItem.counter ? patternFiles(patternOrItem) : patternOrItem.photos || [],
+  // puts in what came from OneDrive, on top of anything changed here in the meantime
+  async incoming(changes) {
+    const out = {};
+    for (const { store, id, used, merged } of changes) {
+      const now = S[store].find(x => x.id === id);
+      if (!now && used && !used.deleted) continue; // deleted here a moment ago
+      const val = structuredClone(now ? merge3(used, now, merged) : merged);
+      if (val.deleted) S[store] = S[store].filter(x => x.id !== id);
+      else if (now) { for (const k of Object.keys(now)) delete now[k]; Object.assign(now, val); } // same object, so an open page has the new copy too
+      else S[store].push(val);
+      (out[store] ||= []).push(val.deleted ? val : now || val);
+    }
+    sortAll();
+    for (const [store, list] of Object.entries(out)) await db.quietPut(store, list);
+    redrawSoon();
+  },
+  gotFiles: () => hydrate(view),
+  changed() {
+    const box = $('#odBox');
+    if (box) box.innerHTML = oneDriveHtml();
+    const bad = ['signin', 'error'].includes(od.status.state);
+    if (current.name === 'home' && bad !== !!syncHooks.shown) redrawSoon();
+    syncHooks.shown = bad;
+  },
+};
+
 routes.settings = async function viewSettings() {
   setTop({ title: 'Settings', back: '#/home' });
   let usage = '';
@@ -1831,6 +1883,7 @@ routes.settings = async function viewSettings() {
     <section class="setting"><h2>Text size</h2><div class="choice">${[['m', 'Normal'], ['l', 'Bigger'], ['xl', 'Biggest']].map(([k, v]) =>
       `<label><input type="radio" name="text" value="${k}" ${(S.settings.text || 'm') === k ? 'checked' : ''}>${v}</label>`).join('')}</div></section>
     ${'wakeLock' in navigator ? `<section class="setting"><h2>Screen</h2><label class="check"><input type="checkbox" data-act="awake" ${S.settings.awake === false ? '' : 'checked'}> Keep the screen on while I’m following a pattern</label></section>` : ''}
+    ${od.available() ? `<section class="setting"><h2>OneDrive</h2><div id="odBox">${oneDriveHtml()}</div></section>` : ''}
     <section class="setting"><h2>Safe copy</h2>
       <p>Saves your notes, row counts, photos, plushies, sellers and sales in one file. Your pattern PDFs aren’t in it, because they’re too big, so keep your original PDF folder.</p>
       <p class="hint">${last ? `Last saved on ${fmtDate(new Date(last).toISOString())}.` : 'You haven’t saved a copy yet.'} ${usage}</p>
@@ -1852,7 +1905,7 @@ routes.settings = async function viewSettings() {
       if (!f) return;
       let data;
       try { data = await readBackup(f); } catch (err) { console.warn(err); e.target.value = ''; return toast('That file isn’t a saved copy from this app, or it’s damaged. Nothing was changed.', 7000); }
-      if (!await confirmBox('Bring back this copy?', `It has ${plural(data.patterns.length, 'pattern')} and ${plural(data.items.length, 'plushie')}, saved on ${fmtDate(new Date(data.exported).toISOString())}. It replaces what’s in the app now (${plural(S.patterns.length, 'pattern')} and ${plural(S.items.length, 'plushie')}). Pattern PDFs already on this device are kept.`, 'Bring it back')) { e.target.value = ''; return; }
+      if (!await confirmBox('Bring back this copy?', `It has ${plural(data.patterns.length, 'pattern')} and ${plural(data.items.length, 'plushie')}, saved on ${fmtDate(new Date(data.exported).toISOString())}. ${od.connected() ? 'Anything newer that’s already in OneDrive but not in this copy will stay.' : `It replaces what’s in the app now (${plural(S.patterns.length, 'pattern')} and ${plural(S.items.length, 'plushie')}).`} Pattern PDFs already on this device are kept.`, 'Bring it back')) { e.target.value = ''; return; }
       forgetUndo();
       data.settings = { ...S.settings, currency: data.settings.currency };
       await db.restore(data);
@@ -1863,15 +1916,22 @@ routes.settings = async function viewSettings() {
   };
   view.onclick = async e => {
     const act = e.target.closest('button')?.dataset.act;
+    if (act === 'odconnect') return od.connect();
+    if (act === 'odrun') return od.run();
+    if (act === 'odstop') {
+      if (await openModal('Stop using OneDrive here?', '<p>Everything stays on this device and in OneDrive, but they won’t be kept the same any more. You can sign in again later.</p>', { ok: 'Stop using it' })) { await od.disconnect(); rerender(); }
+      return;
+    }
     if (act === 'importmany') return chooseImport();
     if (act === 'export') { await downloadBackup(); if (mine === renderNo) rerender(); return; }
     if (act !== 'reset') return;
     const r = await openModal('Delete everything?', `
-      <p>This deletes <b>${plural(S.patterns.length, 'pattern')}, ${plural(S.items.length, 'plushie')} and ${plural(activeSellers().length, 'seller')}</b>, with all their notes, photos and sales. You can’t undo it.</p>
+      <p>This deletes <b>${plural(S.patterns.length, 'pattern')}, ${plural(S.items.length, 'plushie')} and ${plural(activeSellers().length, 'seller')}</b>, with all their notes, photos and sales. You can’t undo it.</p>${od.connected() ? '<p>This also signs the app out of OneDrive on this device. The copy in OneDrive stays, and comes back if you sign in again.</p>' : ''}
       <label>Type RESET to go ahead<input name="confirm" autocomplete="off" autocapitalize="characters" required></label>`,
       { ok: 'Delete everything', danger: true, check: fd => fd.get('confirm').trim().toUpperCase() === 'RESET' ? '' : 'Type the word RESET to go ahead.' });
     if (!r) return;
     forgetUndo();
+    if (od.connected()) await od.disconnect();
     await db.clearAll();
     Object.keys(urlCache).forEach(k => { URL.revokeObjectURL(urlCache[k]); delete urlCache[k]; });
     Object.assign(patF, { q: '', status: 'all', tag: '', sort: 'name' });
@@ -1899,7 +1959,10 @@ async function sweepFiles() {
     view.innerHTML = empty('The app can’t open its saved patterns in this window.<br>Close it and open it again. If you’re in a private window, use a normal one.');
     return;
   }
+  const back = await od.handleReturn().catch(() => 'failed');
   await route();
+  if (back) toast({ connected: 'Signed in to OneDrive', cancelled: 'Not signed in. Nothing has changed.', failed: 'Signing in didn’t work. Please try again.' }[back], 6000);
+  od.start(syncHooks).catch(console.error);
   setTimeout(() => sweepFiles().catch(() => {}), 5000);
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
 })();

@@ -1,8 +1,8 @@
 // Service worker: lets the app open with no internet.
 // App files: try the network first (so updates show up), fall back to the saved copy.
 // PDF viewer and typeface (from the CDN): saved once, then used from the cache.
-const CACHE = 'crochet-v5';
-const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'db.js', 'tidy.js', 'manifest.webmanifest', 'icon.svg', 'icons/apple-touch-icon.png', 'icons/icon-192.png', 'icons/icon-512.png'];
+const CACHE = 'crochet-v6';
+const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'db.js', 'tidy.js', 'merge.js', 'sync.js', 'manifest.webmanifest', 'icon.svg', 'icons/apple-touch-icon.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 const FROM_CDN = [
   'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs',
   'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs',
@@ -40,7 +40,7 @@ self.addEventListener('fetch', e => {
 async function appFile(req) {
   const saved = await caches.match(req, { ignoreSearch: true }) || (req.mode === 'navigate' ? await caches.match('index.html') : null);
   const fresh = fetch(req, { cache: 'no-cache' }).then(r => {
-    if (r.ok) { const cp = r.clone(); caches.open(CACHE).then(c => c.put(req, cp)); }
+    if (r.ok && !new URL(req.url).search) { const cp = r.clone(); caches.open(CACHE).then(c => c.put(req, cp)); } // never keep addresses with a sign-in code in
     return r;
   });
   if (!saved) return fresh;

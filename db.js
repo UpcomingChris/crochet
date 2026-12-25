@@ -28,7 +28,7 @@ function openDB() {
 }
 
 // All the changes in one call are saved together, or not at all.
-async function tx(stores, mode, fn) {
+async function tx(stores, mode, fn, quiet) {
   try {
     const d = await openDB();
     const out = await new Promise((res, rej) => {
@@ -42,10 +42,10 @@ async function tx(stores, mode, fn) {
         if (rq) rq.onsuccess = () => { val = rq.result; };
       } catch (e) { rej(e); try { t.abort(); } catch { /* already finished */ } }
     });
-    if (mode === 'readwrite') channel?.postMessage('saved');
+    if (mode === 'readwrite') { channel?.postMessage('saved'); if (!quiet) window.dispatchEvent(new Event('db-saved')); }
     return out;
   } catch (e) {
-    if (mode === 'readwrite') window.dispatchEvent(new CustomEvent('save-failed', { detail: e }));
+    if (mode === 'readwrite' && !quiet) window.dispatchEvent(new CustomEvent('save-failed', { detail: e }));
     throw e;
   }
 }
@@ -71,6 +71,9 @@ export const db = {
       else t.objectStore(store).put({ id, deleted: true, updated: Date.now() });
     });
   },
+  // used by sync: keeps the times as they are, and doesn't count as a change made here
+  quietPut: (store, list) => tx(store, 'readwrite', t => { for (const v of list) t.objectStore(store).put(v); }, true),
+  keys: store => tx(store, 'readonly', t => t.objectStore(store).getAllKeys()),
   rawAll: store => tx(store, 'readonly', t => t.objectStore(store).getAll()),
   clearAll: () => tx(STORES, 'readwrite', t => { for (const s of STORES) t.objectStore(s).clear(); }),
   // swap in a backup: nothing is removed unless everything in the backup saves

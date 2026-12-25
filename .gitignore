@@ -4,3 +4,4 @@ _test*
 backup*.json
 _*.js
 *.pdf
+_guide/
